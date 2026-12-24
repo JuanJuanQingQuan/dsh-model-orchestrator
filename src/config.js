@@ -14,19 +14,24 @@ export const DEFAULT_WRITE_TOOLS = Object.freeze([
 const ALLOWED_TOP_KEYS = new Set([
   'planner',
   'executor',
+  'executors',
+  'defaultExecutor',
+  'reviewer',
   'reviewCadence',
   'maxAllowedReviewCadence',
+  'maxReviewSteps',
   'failureHandbackThreshold',
   'reviewOnUserMessage',
   'writeTools',
   'exitToolName',
   'enterToolName',
+  'reviewToolName',
   'initSessionWithPlanner',
   'injectGuidance',
   'tracePath',
 ]);
 
-const ALLOWED_ROLE_KEYS = new Set(['provider', 'model', 'reasoningEffort']);
+const ALLOWED_ROLE_KEYS = new Set(['provider', 'model', 'reasoningEffort', 'description']);
 
 function assertPlainObject(value, label) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -69,6 +74,9 @@ function resolveRole(raw, label) {
   if (raw.reasoningEffort !== undefined) {
     role.reasoningEffort = assertNonEmptyString(raw.reasoningEffort, `${label}.reasoningEffort`);
   }
+  if (raw.description !== undefined) {
+    role.description = assertNonEmptyString(raw.description, `${label}.description`);
+  }
   return Object.freeze(role);
 }
 
@@ -78,9 +86,53 @@ function expandHome(filePath) {
   return filePath;
 }
 
+function resolveExecutors(raw) {
+  const hasSingle = raw.executor !== undefined;
+  const hasMap = raw.executors !== undefined;
+
+  if (!hasSingle && !hasMap) {
+    throw new Error('plan-execute config: must provide either `executor` or `executors`');
+  }
+  if (hasSingle && hasMap) {
+    throw new Error('plan-execute config: specify either `executor` or `executors`, not both');
+  }
+
+  if (hasSingle) {
+    const single = resolveRole(raw.executor, 'executor');
+    const executors = Object.freeze({ default: single });
+    if (raw.defaultExecutor !== undefined && raw.defaultExecutor !== 'default') {
+      throw new Error('plan-execute config: defaultExecutor must be "default" when using single `executor`');
+    }
+    return { executors, defaultExecutor: 'default', executor: single };
+  }
+
+  assertPlainObject(raw.executors, 'executors');
+  const keys = Object.keys(raw.executors);
+  if (keys.length === 0) {
+    throw new Error('plan-execute config: `executors` must define at least one named executor');
+  }
+  const built = {};
+  for (const key of keys) {
+    const cleanKey = assertNonEmptyString(key, `executors key "${key}"`);
+    built[cleanKey] = resolveRole(raw.executors[key], `executors.${cleanKey}`);
+  }
+  const executors = Object.freeze(built);
+  const defaultExecutor = raw.defaultExecutor !== undefined
+    ? assertNonEmptyString(raw.defaultExecutor, 'defaultExecutor')
+    : Object.hasOwn(executors, 'default')
+      ? 'default'
+      : Object.keys(executors)[0];
+  if (!Object.hasOwn(executors, defaultExecutor)) {
+    throw new Error(
+      `plan-execute config: defaultExecutor "${defaultExecutor}" not found in executors (${Object.keys(executors).join(', ')})`,
+    );
+  }
+  return { executors, defaultExecutor, executor: executors[defaultExecutor] };
+}
+
 /**
  * Validate and normalize Plan-Execute config.
- * Fails fast on missing/invalid/unknown fields.
+ * Supports single `executor`, named multi-model `executors`, and optional read-only `reviewer`.
  */
 export function resolveConfig(raw) {
   assertPlainObject(raw, 'root');
@@ -91,7 +143,8 @@ export function resolveConfig(raw) {
   }
 
   const planner = resolveRole(raw.planner, 'planner');
-  const executor = resolveRole(raw.executor, 'executor');
+  const { executors, defaultExecutor, executor } = resolveExecutors(raw);
+  const reviewer = raw.reviewer !== undefined ? resolveRole(raw.reviewer, 'reviewer') : null;
 
   // Default 15 steps; 0 disables periodic cadence handback (failure/user-interrupt still work).
   const reviewCadence = raw.reviewCadence === undefined
@@ -107,6 +160,10 @@ export function resolveConfig(raw) {
       `plan-execute config: reviewCadence (${reviewCadence}) cannot exceed maxAllowedReviewCadence (${maxAllowedReviewCadence})`,
     );
   }
+
+  const maxReviewSteps = raw.maxReviewSteps === undefined
+    ? 8
+    : assertNonNegativeInt(raw.maxReviewSteps, 'maxReviewSteps');
 
   // 0 disables consecutive-failure auto-latch; default 2.
   const failureHandbackThreshold = raw.failureHandbackThreshold === undefined
@@ -133,9 +190,13 @@ export function resolveConfig(raw) {
   const enterToolName = raw.enterToolName === undefined
     ? 'enter_plan_mode'
     : assertNonEmptyString(raw.enterToolName, 'enterToolName');
+  const reviewToolName = raw.reviewToolName === undefined
+    ? 'request_review'
+    : assertNonEmptyString(raw.reviewToolName, 'reviewToolName');
 
-  if (exitToolName === enterToolName) {
-    throw new Error('plan-execute config: exitToolName and enterToolName must differ');
+  const names = reviewer ? [exitToolName, enterToolName, reviewToolName] : [exitToolName, enterToolName];
+  if (new Set(names).size !== names.length) {
+    throw new Error('plan-execute config: tool names (exitToolName, enterToolName, reviewToolName) must all differ');
   }
 
   const initSessionWithPlanner = raw.initSessionWithPlanner === undefined
@@ -154,13 +215,18 @@ export function resolveConfig(raw) {
   return Object.freeze({
     planner,
     executor,
+    executors,
+    defaultExecutor,
+    reviewer,
     reviewCadence,
     maxAllowedReviewCadence,
+    maxReviewSteps,
     failureHandbackThreshold,
     reviewOnUserMessage,
     writeTools,
     exitToolName,
     enterToolName,
+    reviewToolName,
     initSessionWithPlanner,
     injectGuidance,
     tracePath,

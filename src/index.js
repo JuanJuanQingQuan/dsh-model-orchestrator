@@ -13,6 +13,7 @@ import {
   onAssistantStepCompleted,
   onToolOutcome,
   replayStateFromEvents,
+  requestReview,
   toEventPayload,
 } from './state.js';
 import { appendTrace, extractUsage } from './trace.js';
@@ -22,6 +23,7 @@ export {
   PLAN_EXECUTE_EVENT,
   createInitialState,
   exitPlanMode,
+  requestReview,
   enterPlanMode,
   latchReviewDue,
   onAssistantStepCompleted,
@@ -43,17 +45,27 @@ function makeNoticeMessage(text) {
   });
 }
 
+function getEventMessage(event) {
+  // DSH 0.3.x stores the frozen AssistantMessage at `event.data.message` (fallback `event.message` for mocks).
+  return event?.data?.message ?? event?.message ?? null;
+}
+
 function inspectHandoffCalls(event, config) {
-  const content = event?.message?.content ?? event?.content;
-  if (!Array.isArray(content)) return { calledEnterPlan: false, calledExitPlan: false };
+  const msg = getEventMessage(event);
+  const content = msg?.content ?? event?.content;
+  if (!Array.isArray(content)) {
+    return { calledEnterPlan: false, calledExitPlan: false, calledRequestReview: false };
+  }
   let calledEnterPlan = false;
   let calledExitPlan = false;
+  let calledRequestReview = false;
   for (const block of content) {
     if (!block || block.type !== 'tool-call') continue;
     if (block.name === config.enterToolName) calledEnterPlan = true;
     if (block.name === config.exitToolName) calledExitPlan = true;
+    if (config.reviewer && block.name === config.reviewToolName) calledRequestReview = true;
   }
-  return { calledEnterPlan, calledExitPlan };
+  return { calledEnterPlan, calledExitPlan, calledRequestReview };
 }
 
 function isUserInterruptMessage(msg) {
@@ -61,24 +73,64 @@ function isUserInterruptMessage(msg) {
   return kind === 'user' || kind === undefined;
 }
 
+function describeExecutors(config) {
+  const entries = Object.entries(config.executors);
+  if (entries.length === 1) {
+    return formatRole(entries[0][1]);
+  }
+  return entries
+    .map(([name, role]) => {
+      const def = name === config.defaultExecutor ? ', default' : '';
+      const note = role.description ? ` — ${role.description}` : '';
+      return `${name}: ${formatRole(role)}${def}${note}`;
+    })
+    .join('; ');
+}
+
 function renderPolicyText(state, config) {
   const plannerDesc = formatRole(config.planner);
-  const executorDesc = formatRole(config.executor);
 
   if (state.phase === 'plan') {
-    return [
+    const execDesc = describeExecutors(config);
+    const lines = [
       `Plan Mode is ON (planner: ${plannerDesc}).`,
       `Editing tools are refused by plan_mode_gate while in Plan Mode.`,
-      `Investigate read-only until root cause, target files, key code snippets/contracts, verification commands, and "Re-plan if" stop lines are solid, then call \`${config.exitToolName}\` to hand execution to ${executorDesc} (default review_cadence=${config.reviewCadence}, 0 disables periodic review).`,
-    ].join(' ');
+      `Investigate read-only until root cause, target files, key code snippets/contracts, verification commands, and "Re-plan if" stop lines are solid, then call \`${config.exitToolName}\` to hand execution to [${execDesc}] (default review_cadence=${config.reviewCadence}, 0 disables periodic review).`,
+    ];
+    if (config.reviewer) {
+      lines.push(
+        `For focused independent read-only review (contracts, compatibility, logic, concurrency, security), call \`${config.reviewToolName}\` (${formatRole(config.reviewer)}).`,
+      );
+    }
+    return lines.join(' ');
   }
 
+  if (state.phase === 'review') {
+    const reviewerDesc = config.reviewer ? formatRole(config.reviewer) : plannerDesc;
+    const stepInfo = config.maxReviewSteps > 0
+      ? `${state.reviewInvocations}/${config.maxReviewSteps} invocations`
+      : `${state.reviewInvocations} invocations`;
+    const base = [
+      `Review Mode is ON (reviewer: ${reviewerDesc}, ${stepInfo}, read-only).`,
+      'Editing tools are refused by plan_mode_gate. Inspect only targeted files/diffs and run read-only verification; report only evidence-backed P0–P2 defects with exact file:line.',
+      `Call \`${config.enterToolName}\` with your findings to return control to the planner.`,
+    ];
+    if (state.reviewDue) {
+      base.push(
+        `[plan review due] Checkpoint is latched (${state.reviewDueReason ?? 'review_due'}): all tools except \`${config.enterToolName}\` are refused. Call \`${config.enterToolName}\` now.`,
+      );
+    }
+    return base.join(' ');
+  }
+
+  const activeName = state.activeExecutor ?? config.defaultExecutor;
+  const activeRole = config.executors[activeName] ?? config.executor;
   const cadenceInfo = state.reviewCadence > 0
     ? `${state.execInvocations}/${state.reviewCadence} invocations`
     : `${state.execInvocations} invocations (periodic review off)`;
 
   const base = [
-    `Plan Mode is OFF (executor: ${executorDesc}, ${cadenceInfo}).`,
+    `Plan Mode is OFF (executor "${activeName}": ${formatRole(activeRole)}, ${cadenceInfo}).`,
     `Carry out the plan in order and verify as specified.`,
     `Call \`${config.enterToolName}\` with a structured status report if a verification fails twice, assumptions break, work goes outside the plan, or \`[plan review due]\` is requested.`,
   ];
@@ -129,6 +181,17 @@ export class PlanExecuteController extends Service {
     }
   }
 
+  roleForState(state) {
+    if (state.phase === 'execute') {
+      const name = state.activeExecutor ?? this.config.defaultExecutor;
+      return this.config.executors[name] ?? this.config.executor;
+    }
+    if (state.phase === 'review' && this.config.reviewer) {
+      return this.config.reviewer;
+    }
+    return this.config.planner;
+  }
+
   initAgent(agent) {
     const session = agent.session;
     const events = Array.isArray(session.events) ? session.events : null;
@@ -143,7 +206,7 @@ export class PlanExecuteController extends Service {
     }
     this.writeTrace(session.id, 'session_init', replayed, {
       replayed: hasHistory,
-      target: formatRole(replayed.phase === 'execute' ? this.config.executor : this.config.planner),
+      target: formatRole(this.roleForState(replayed)),
     });
   }
 
@@ -153,7 +216,9 @@ export class PlanExecuteController extends Service {
       sessionId,
       event: eventName,
       phase: state.phase,
+      activeExecutor: state.activeExecutor,
       execInvocations: state.execInvocations,
+      reviewInvocations: state.reviewInvocations,
       reviewCadence: state.reviewCadence,
       reviewDue: state.reviewDue,
       reviewDueReason: state.reviewDueReason,
@@ -175,12 +240,14 @@ export class PlanExecuteController extends Service {
         self.writeTrace(sessionId, 'plan_mode_gate_denied', state, {
           toolName: execution.name,
         });
+        const code = state.phase !== 'plan' && state.reviewDue
+          ? 'PLAN_REVIEW_DUE'
+          : state.phase === 'review'
+            ? 'REVIEW_MODE_READ_ONLY'
+            : 'PLAN_MODE_READ_ONLY';
         return {
           reason: denial,
-          info: {
-            name: 'PlanModeGateError',
-            code: state.phase === 'plan' ? 'PLAN_MODE_READ_ONLY' : 'PLAN_REVIEW_DUE',
-          },
+          info: { name: 'PlanModeGateError', code },
         };
       }
       return undefined;
@@ -193,31 +260,41 @@ export class PlanExecuteController extends Service {
 
   registerTools() {
     const self = this;
+    const executorNames = Object.keys(this.config.executors);
+    const exitParameters = {
+      plan: {
+        type: 'string',
+        required: true,
+        description: 'Actionable execution plan (may include concrete code snippets, exact file paths, test commands, and Re-plan conditions).',
+      },
+      review_cadence: {
+        type: 'integer',
+        description: `Optional execution step cadence before forced review checkpoint (0 disables periodic review; default ${this.config.reviewCadence}, max ${this.config.maxAllowedReviewCadence}).`,
+      },
+    };
+    if (executorNames.length > 1) {
+      exitParameters.executor = {
+        type: 'string',
+        enum: executorNames,
+        description: `Named executor role to run this plan (default: "${this.config.defaultExecutor}"). Available: ${describeExecutors(this.config)}.`,
+      };
+    }
 
-    // Static tool catalog: both tools stay registered across phases to maximize KV cache reuse.
+    // Static tool catalog: all configured handoff tools stay registered across phases for KV cache stability.
     this.ctx.tools.register(
       defineTool({
         name: this.config.exitToolName,
         host: 'independent',
         description:
-          'Leave PLAN mode and hand off this shared-trajectory session to the EXECUTOR model starting next step. Include target files, key code/contracts, verification commands, and "Re-plan if" stop conditions. Refused if already in execute mode.',
-        parameters: {
-          plan: {
-            type: 'string',
-            required: true,
-            description: 'Actionable execution plan (may include concrete code snippets, exact file paths, test commands, and Re-plan conditions).',
-          },
-          review_cadence: {
-            type: 'integer',
-            description: `Optional execution step cadence before forced review checkpoint (0 disables periodic review; default ${this.config.reviewCadence}, max ${this.config.maxAllowedReviewCadence}).`,
-          },
-        },
+          'Leave PLAN (or REVIEW) mode and hand off this shared-trajectory session to an EXECUTOR model starting next step. Include target files, key code/contracts, verification commands, and "Re-plan if" stop conditions. Refused if already in execute mode.',
+        parameters: exitParameters,
         output: {
           schema: {
             type: 'object',
             additionalProperties: false,
             properties: {
               phase: { type: 'string', required: true },
+              executor: { type: 'string', required: true },
               target: { type: 'string', required: true },
               reviewCadence: { type: 'integer', required: true },
               switchCount: { type: 'integer', required: true },
@@ -231,7 +308,7 @@ export class PlanExecuteController extends Service {
               {
                 type: 'text',
                 text: [
-                  `Plan mode is off: the next step runs on the execution model (${value.target}, ${cadenceText}).`,
+                  `Plan mode is off: the next step runs on executor "${value.executor}" (${value.target}, ${cadenceText}).`,
                   `Carry out the plan below in order, verify as specified, and call \`${self.config.enterToolName}\` if a verification fails twice, assumptions break, work goes outside the plan, or \`[plan review due]\` is requested.`,
                   `<plan>\n${args.plan}\n</plan>`,
                 ].join('\n'),
@@ -249,7 +326,11 @@ export class PlanExecuteController extends Service {
           try {
             result = exitPlanMode(
               current,
-              { plan: args?.plan, reviewCadence: args?.review_cadence },
+              {
+                plan: args?.plan,
+                executor: args?.executor,
+                reviewCadence: args?.review_cadence,
+              },
               self.config,
             );
           } catch (err) {
@@ -261,10 +342,12 @@ export class PlanExecuteController extends Service {
           self.setState(agent.session, result.state);
           agent.model.select(roleToSelection(result.targetRole));
           self.writeTrace(agent.session.id, self.config.exitToolName, result.state, {
+            executor: result.executorName,
             target: formatRole(result.targetRole),
           });
           return {
             phase: result.state.phase,
+            executor: result.executorName,
             target: formatRole(result.targetRole),
             reviewCadence: result.state.reviewCadence,
             switchCount: result.state.switchCount,
@@ -273,17 +356,87 @@ export class PlanExecuteController extends Service {
       }),
     );
 
+    if (this.config.reviewer) {
+      this.ctx.tools.register(
+        defineTool({
+          name: this.config.reviewToolName,
+          host: 'independent',
+          description:
+            `Switch this shared-trajectory session to the read-only REVIEWER model (${formatRole(this.config.reviewer)}) starting next step for targeted contract, compatibility, logic, concurrency, or security review.`,
+          parameters: {
+            scope: {
+              type: 'string',
+              required: true,
+              description: 'Exact file paths/diffs and verification focus for the reviewer.',
+            },
+            summary: {
+              type: 'string',
+              description: 'Optional concise context on changes made and suspected risks.',
+            },
+          },
+          output: {
+            schema: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                phase: { type: 'string', required: true },
+                target: { type: 'string', required: true },
+                maxReviewSteps: { type: 'integer', required: true },
+                switchCount: { type: 'integer', required: true },
+              },
+            },
+            render: (args, value) => [
+              {
+                type: 'text',
+                text: [
+                  `[review mode] The next step runs on the read-only reviewer model (${value.target}, maxReviewSteps=${value.maxReviewSteps}).`,
+                  `Editing tools are refused. Report only evidence-backed P0-P2 defects with exact file:line, then call \`${self.config.enterToolName}\`.`,
+                  `<review_scope>\n${args.scope}\n</review_scope>`,
+                ].join('\n'),
+              },
+            ],
+          },
+          execute: async (args, exec) => {
+            const agent = exec.agent;
+            if (!agent) {
+              throw new ToolContextUnavailableError(`${self.config.reviewToolName} requires a calling agent`);
+            }
+            const current = self.getState(agent.session.id);
+            const result = requestReview(
+              current,
+              { scope: args?.scope, summary: args?.summary },
+              self.config,
+            );
+            if (!result.ok) {
+              throw new ToolArgsError([result.error]);
+            }
+            self.setState(agent.session, result.state);
+            agent.model.select(roleToSelection(result.targetRole));
+            self.writeTrace(agent.session.id, self.config.reviewToolName, result.state, {
+              target: formatRole(result.targetRole),
+            });
+            return {
+              phase: result.state.phase,
+              target: formatRole(result.targetRole),
+              maxReviewSteps: self.config.maxReviewSteps,
+              switchCount: result.state.switchCount,
+            };
+          },
+        }),
+      );
+    }
+
     this.ctx.tools.register(
       defineTool({
         name: this.config.enterToolName,
         host: 'independent',
         description:
-          'Return control from EXECUTE mode back to the PLANNER model starting next step. Provide a factual status report: completed steps, verification outputs, repeated failures, unplanned work, remaining steps, and decisions needed.',
+          'Return control from EXECUTE or REVIEW mode back to the PLANNER model starting next step. Provide a factual status report or evidence-backed review findings.',
         parameters: {
           reason: {
             type: 'string',
             required: true,
-            description: 'Structured status report for the planner model.',
+            description: 'Structured status report or review findings for the planner model.',
           },
         },
         output: {
@@ -301,7 +454,7 @@ export class PlanExecuteController extends Service {
               type: 'text',
               text: [
                 `[plan review] Plan mode is on: the next step runs on the planning model (${value.target}).`,
-                `Editing tools are refused until \`${self.config.exitToolName}\` is called. Status report from execution model:`,
+                `Editing tools are refused until \`${self.config.exitToolName}\` is called. Report received:`,
                 `<report>\n${args.reason}\n</report>`,
               ].join('\n'),
             },
@@ -361,7 +514,7 @@ export class PlanExecuteController extends Service {
       this.states.delete(agent.session.id);
     });
 
-    // Latch reviewDue on user interjection during execute phase; flush any pending notice into pre-step.
+    // Latch reviewDue on user interjection during execute phase; flush pending notices into pre-step.
     ctx.on('agent/pre-step', async ({ agent, messages, signal }, next) => {
       const decision = await next();
       if (decision.kind === 'reject' || signal?.aborted) return decision;
@@ -402,7 +555,10 @@ export class PlanExecuteController extends Service {
       const current = this.getState(sessionId);
       const isError = Boolean(result?.isError || result?.error || result?.ok === false || result?.kind === 'error');
       const errCode = result?.error?.code ?? result?.info?.code;
-      const isGateDenial = errCode === 'PLAN_MODE_READ_ONLY' || errCode === 'PLAN_REVIEW_DUE';
+      const isGateDenial =
+        errCode === 'PLAN_MODE_READ_ONLY' ||
+        errCode === 'REVIEW_MODE_READ_ONLY' ||
+        errCode === 'PLAN_REVIEW_DUE';
       const outcome = onToolOutcome(
         current,
         { toolName: exec.name, isError, isGateDenial },
@@ -419,13 +575,14 @@ export class PlanExecuteController extends Service {
       }
     });
 
-    // Track execution invocations, cadence checkpoint latching, and PlanHandback safety net.
+    // Track execution/review invocations, checkpoint latching, and PlanHandback safety net.
     ctx.on('session/event', (session, event) => {
       if (!event || event.type !== 'assistant/message') return;
       const current = this.getState(session.id);
-      const usage = extractUsage(event);
-      const sourceModel = event?.message?.source?.model ?? null;
-      const sourceProvider = event?.message?.source?.provider ?? null;
+      const msg = getEventMessage(event);
+      const usage = extractUsage(event?.data ?? event);
+      const sourceModel = msg?.source?.model ?? null;
+      const sourceProvider = msg?.source?.provider ?? null;
       const calls = inspectHandoffCalls(event, this.config);
 
       const stepOutcome = onAssistantStepCompleted(current, calls, this.config);
@@ -444,7 +601,7 @@ export class PlanExecuteController extends Service {
       } else if (stepOutcome.action === 'latch_review_due') {
         this.setState(session, stepOutcome.state);
         this.writeTrace(session.id, 'review_due_latched', stepOutcome.state, {
-          trigger: 'cadence_cap',
+          trigger: current.phase === 'review' ? 'review_step_cap' : 'cadence_cap',
           sourceProvider,
           sourceModel,
           usage,
@@ -456,6 +613,7 @@ export class PlanExecuteController extends Service {
           sourceModel,
           calledEnterPlan: calls.calledEnterPlan,
           calledExitPlan: calls.calledExitPlan,
+          calledRequestReview: calls.calledRequestReview,
           usage,
         });
       }

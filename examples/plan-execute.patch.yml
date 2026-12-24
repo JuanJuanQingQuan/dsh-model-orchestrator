@@ -17,12 +17,27 @@
           provider: <your-planner-provider>
           model: <your-planner-model>
           reasoningEffort: high
-        executor:
-          provider: <your-executor-provider>
-          model: <your-executor-model>
+        # Use `executor: { ... }` for a single executor, or `executors: { ... }` for multiple named tiers.
+        executors:
+          default:
+            provider: <your-executor-provider>
+            model: <your-executor-model>
+            reasoningEffort: medium
+            description: "general scoped coding, tests, and config scans"
+          fast:
+            provider: <your-fast-executor-provider>
+            model: <your-fast-executor-model>
+            reasoningEffort: low
+            description: "lightweight high-IO edits and log/file extraction"
+        defaultExecutor: default
+        # Optional read-only reviewer role (enables `request_review` tool).
+        reviewer:
+          provider: <your-reviewer-provider>
+          model: <your-reviewer-model>
           reasoningEffort: medium
         reviewCadence: 15                  # Default 15-step review checkpoint; set 0 to disable periodic review
         maxAllowedReviewCadence: 50
+        maxReviewSteps: 8                  # Step cap for review phase; set 0 to disable
         failureHandbackThreshold: 2        # Latch reviewDue after 2 consecutive tool failures; 0 disables
         reviewOnUserMessage: true          # Latch reviewDue if user sends new input during execute phase
         initSessionWithPlanner: true

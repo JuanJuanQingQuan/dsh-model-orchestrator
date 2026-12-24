@@ -7,7 +7,9 @@ export const PLAN_EXECUTE_EVENT = 'plan-execute/state';
 export function createInitialState(config) {
   return {
     phase: 'plan',
+    activeExecutor: null,
     execInvocations: 0,
+    reviewInvocations: 0,
     reviewCadence: config.reviewCadence,
     reviewDue: false,
     reviewDueReason: null,
@@ -36,10 +38,25 @@ export function resolveCadence(requested, config) {
 }
 
 /**
- * Plan -> Execute transition triggered by `exit_plan_mode(plan, review_cadence?)`.
+ * Resolve a requested executor role name from config.executors.
+ */
+export function resolveExecutorName(requested, config) {
+  if (requested === undefined || requested === null || requested === '') {
+    return config.defaultExecutor;
+  }
+  if (typeof requested !== 'string' || !Object.hasOwn(config.executors, requested)) {
+    throw new Error(
+      `Unknown executor "${requested}". Available executors: ${Object.keys(config.executors).join(', ')}`,
+    );
+  }
+  return requested;
+}
+
+/**
+ * Plan (or Review) -> Execute transition triggered by `exit_plan_mode(plan, executor?, review_cadence?)`.
  * Rejected while already in execute phase to prevent self-resetting cadence/gates.
  */
-export function exitPlanMode(state, { plan, reviewCadence }, config, now = Date.now()) {
+export function exitPlanMode(state, { plan, executor, reviewCadence }, config, now = Date.now()) {
   if (state.phase === 'execute') {
     return {
       ok: false,
@@ -50,14 +67,19 @@ export function exitPlanMode(state, { plan, reviewCadence }, config, now = Date.
   if (typeof plan !== 'string' || plan.trim() === '') {
     return { ok: false, error: 'plan must be a non-empty string', state };
   }
+  const executorName = resolveExecutorName(executor, config);
+  const targetRole = config.executors[executorName];
   const effectiveCadence = resolveCadence(reviewCadence, config);
   return {
     ok: true,
-    targetRole: config.executor,
+    executorName,
+    targetRole,
     state: {
       ...state,
       phase: 'execute',
+      activeExecutor: executorName,
       execInvocations: 0,
+      reviewInvocations: 0,
       reviewCadence: effectiveCadence,
       reviewDue: false,
       reviewDueReason: null,
@@ -71,7 +93,46 @@ export function exitPlanMode(state, { plan, reviewCadence }, config, now = Date.
 }
 
 /**
- * Execute -> Plan transition triggered by `enter_plan_mode(reason)`.
+ * Plan or Execute -> Review transition triggered by `request_review(scope, summary?)`.
+ * Review phase is strictly read-only.
+ */
+export function requestReview(state, { scope, summary }, config, now = Date.now()) {
+  if (!config.reviewer) {
+    return { ok: false, error: 'reviewer role is not configured', state };
+  }
+  if (state.phase === 'review') {
+    return {
+      ok: false,
+      error: `Already in review phase. Call ${config.enterToolName} to return to plan mode.`,
+      state,
+    };
+  }
+  if (typeof scope !== 'string' || scope.trim() === '') {
+    return { ok: false, error: 'scope must be a non-empty string', state };
+  }
+  return {
+    ok: true,
+    targetRole: config.reviewer,
+    reviewSummary: typeof summary === 'string' && summary.trim() ? summary.trim() : null,
+    state: {
+      ...state,
+      phase: 'review',
+      activeExecutor: null,
+      execInvocations: 0,
+      reviewInvocations: 0,
+      reviewDue: false,
+      reviewDueReason: null,
+      consecutiveFailures: 0,
+      switchCount: state.switchCount + 1,
+      lastReason: 'request_review',
+      lastHandoffAt: now,
+      pendingNotice: null,
+    },
+  };
+}
+
+/**
+ * Execute or Review -> Plan transition triggered by `enter_plan_mode(reason)`.
  */
 export function enterPlanMode(state, { reason }, config, now = Date.now()) {
   if (state.phase === 'plan') {
@@ -90,7 +151,9 @@ export function enterPlanMode(state, { reason }, config, now = Date.now()) {
     state: {
       ...state,
       phase: 'plan',
+      activeExecutor: null,
       execInvocations: 0,
+      reviewInvocations: 0,
       reviewDue: false,
       reviewDueReason: null,
       consecutiveFailures: 0,
@@ -103,13 +166,11 @@ export function enterPlanMode(state, { reason }, config, now = Date.now()) {
 }
 
 /**
- * Latch reviewDue=true during execute phase (due to cadence cap, repeated failures, or user message).
- * Does NOT immediately switch models — plan_mode_gate refuses all tools except enter_plan_mode
- * so the executor produces a structured status report first; if it ignores the gate and emits
- * plain text, PlanHandback force-switches back to the planner.
+ * Latch reviewDue=true during execute or review phase.
+ * plan_mode_gate refuses all tools except enter_plan_mode until report or PlanHandback.
  */
 export function latchReviewDue(state, reason, noticeText) {
-  if (state.phase !== 'execute' || state.reviewDue) {
+  if (state.phase === 'plan' || state.reviewDue) {
     return { latched: false, state };
   }
   return {
@@ -124,65 +185,81 @@ export function latchReviewDue(state, reason, noticeText) {
 }
 
 /**
- * Record one completed assistant invocation in execute phase.
- * If reviewDue was ALREADY latched and the executor ignored it (no enter_plan_mode call),
+ * Record one completed assistant invocation in execute/review phase.
+ * If reviewDue was already latched and the active model ignored it (no enter_plan_mode call),
  * triggers PlanHandback: forces immediate switch back to planner.
  */
-export function onAssistantStepCompleted(state, { calledEnterPlan, calledExitPlan }, config, now = Date.now()) {
-  if (state.phase !== 'execute' || calledEnterPlan || calledExitPlan) {
+export function onAssistantStepCompleted(state, { calledEnterPlan, calledExitPlan, calledRequestReview }, config, now = Date.now()) {
+  if (state.phase === 'plan' || calledEnterPlan || calledExitPlan || calledRequestReview) {
     return { action: 'none', state, targetRole: null };
   }
 
-  // PlanHandback: executor ignored reviewDue gate and responded without calling enter_plan_mode.
+  // PlanHandback: executor/reviewer ignored reviewDue gate and emitted plain text.
   if (state.reviewDue) {
     const reasonLabel = state.reviewDueReason ?? 'review_due';
+    const prevPhase = state.phase;
     return {
       action: 'plan_handback',
       targetRole: config.planner,
       state: {
         ...state,
         phase: 'plan',
+        activeExecutor: null,
         execInvocations: 0,
+        reviewInvocations: 0,
         reviewDue: false,
         reviewDueReason: null,
         consecutiveFailures: 0,
         switchCount: state.switchCount + 1,
-        lastReason: `plan_handback:${reasonLabel}`,
+        lastReason: `plan_handback:${prevPhase}:${reasonLabel}`,
         lastHandoffAt: now,
         pendingNotice:
-          `[plan review] PlanHandback forced switch back to planner (${reasonLabel}): ` +
-          `the execution model replied without calling ${config.enterToolName}. ` +
-          'Review actual workspace state/diffs before proceeding.',
+          `[plan review] PlanHandback forced switch back to planner from ${prevPhase} (${reasonLabel}): ` +
+          `the model replied without calling ${config.enterToolName}. Review actual state/diffs before proceeding.`,
       },
     };
   }
 
-  const nextCount = state.execInvocations + 1;
-  const progressed = { ...state, execInvocations: nextCount };
-  if (progressed.reviewCadence > 0 && nextCount >= progressed.reviewCadence) {
-    const notice =
-      `[plan review due] ${nextCount} invocations of the execution model have run ` +
-      `(review_cadence=${progressed.reviewCadence}). All tools except \`${config.enterToolName}\` are now refused. ` +
-      `Call \`${config.enterToolName}\` immediately with a concise status report covering completed steps, ` +
-      'verification results, failures/risks, remaining work, and decisions needed.';
-    const { state: latched } = latchReviewDue(progressed, 'cadence_cap', notice);
-    return { action: 'latch_review_due', state: latched, targetRole: null };
+  if (state.phase === 'execute') {
+    const nextCount = state.execInvocations + 1;
+    const progressed = { ...state, execInvocations: nextCount };
+    if (progressed.reviewCadence > 0 && nextCount >= progressed.reviewCadence) {
+      const notice =
+        `[plan review due] ${nextCount} invocations of the execution model have run ` +
+        `(review_cadence=${progressed.reviewCadence}). All tools except \`${config.enterToolName}\` are now refused. ` +
+        `Call \`${config.enterToolName}\` immediately with a concise status report covering completed steps, ` +
+        'verification results, failures/risks, remaining work, and decisions needed.';
+      const { state: latched } = latchReviewDue(progressed, 'cadence_cap', notice);
+      return { action: 'latch_review_due', state: latched, targetRole: null };
+    }
+    return { action: 'counted', state: progressed, targetRole: null };
   }
 
+  // review phase step counting
+  const nextCount = state.reviewInvocations + 1;
+  const progressed = { ...state, reviewInvocations: nextCount };
+  if (config.maxReviewSteps > 0 && nextCount >= config.maxReviewSteps) {
+    const notice =
+      `[plan review due] ${nextCount} invocations of the reviewer model have run ` +
+      `(maxReviewSteps=${config.maxReviewSteps}). All tools except \`${config.enterToolName}\` are now refused. ` +
+      `Call \`${config.enterToolName}\` immediately with evidence-backed findings gathered so far.`;
+    const { state: latched } = latchReviewDue(progressed, 'review_step_cap', notice);
+    return { action: 'latch_review_due', state: latched, targetRole: null };
+  }
   return { action: 'counted', state: progressed, targetRole: null };
 }
 
 /**
  * Track tool execution outcome in execute phase.
  * Consecutive failures reaching failureHandbackThreshold latch reviewDue.
- * Ignores handoff tools and gate-denial errors so a blocked call doesn't distort counts.
  */
 export function onToolOutcome(state, { toolName, isError, isGateDenial }, config) {
   if (
     state.phase !== 'execute' ||
     isGateDenial ||
     toolName === config.enterToolName ||
-    toolName === config.exitToolName
+    toolName === config.exitToolName ||
+    toolName === config.reviewToolName
   ) {
     return { latched: false, state };
   }
@@ -209,6 +286,18 @@ export function onToolOutcome(state, { toolName, isError, isGateDenial }, config
  * Returns a model-facing denial string or undefined if allowed.
  */
 export function evaluateToolGate(state, toolName, config, writeToolSet) {
+  // reviewDue latched in execute or review: refuse every tool except enter_plan_mode.
+  if (state.phase !== 'plan' && state.reviewDue) {
+    if (toolName !== config.enterToolName) {
+      return (
+        `[plan review due] plan_mode_gate: \`${toolName}\` is refused because a review checkpoint is latched ` +
+        `(reason: ${state.reviewDueReason ?? 'review_due'}). ` +
+        `Call \`${config.enterToolName}\` with your structured report now.`
+      );
+    }
+    return undefined;
+  }
+
   if (state.phase === 'plan') {
     if (writeToolSet.has(toolName)) {
       return (
@@ -219,13 +308,11 @@ export function evaluateToolGate(state, toolName, config, writeToolSet) {
     return undefined;
   }
 
-  // execute phase with reviewDue latched: refuse every tool except enter_plan_mode.
-  if (state.phase === 'execute' && state.reviewDue) {
-    if (toolName !== config.enterToolName) {
+  if (state.phase === 'review') {
+    if (writeToolSet.has(toolName)) {
       return (
-        `[plan review due] plan_mode_gate: \`${toolName}\` is refused because a review checkpoint is latched ` +
-        `(reason: ${state.reviewDueReason ?? 'review_due'}). ` +
-        `Call \`${config.enterToolName}\` with your structured status report now.`
+        `plan_mode_gate: \`${toolName}\` is refused in REVIEW mode (read-only). ` +
+        `Report evidence-backed findings via \`${config.enterToolName}\` without modifying workspace files.`
       );
     }
     return undefined;
@@ -242,7 +329,9 @@ export function consumePendingNotice(state) {
 export function toEventPayload(state) {
   return {
     phase: state.phase,
+    activeExecutor: state.activeExecutor,
     execInvocations: state.execInvocations,
+    reviewInvocations: state.reviewInvocations,
     reviewCadence: state.reviewCadence,
     reviewDue: state.reviewDue,
     reviewDueReason: state.reviewDueReason,
@@ -258,11 +347,17 @@ export function replayStateFromEvents(events, config) {
   for (const event of events) {
     if (!event || event.type !== PLAN_EXECUTE_EVENT) continue;
     const p = event.payload ?? event.data ?? event;
-    if (!p || (p.phase !== 'plan' && p.phase !== 'execute')) continue;
+    if (!p || (p.phase !== 'plan' && p.phase !== 'execute' && p.phase !== 'review')) continue;
+    const activeExecutor =
+      typeof p.activeExecutor === 'string' && Object.hasOwn(config.executors, p.activeExecutor)
+        ? p.activeExecutor
+        : null;
     state = {
       ...state,
       phase: p.phase,
+      activeExecutor,
       execInvocations: Number.isInteger(p.execInvocations) && p.execInvocations >= 0 ? p.execInvocations : 0,
+      reviewInvocations: Number.isInteger(p.reviewInvocations) && p.reviewInvocations >= 0 ? p.reviewInvocations : 0,
       reviewCadence:
         Number.isInteger(p.reviewCadence) && p.reviewCadence >= 0
           ? Math.min(p.reviewCadence, config.maxAllowedReviewCadence)
