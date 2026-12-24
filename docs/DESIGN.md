@@ -1,4 +1,4 @@
-# Shared-Trajectory Plan-Execute Design
+# Shared-Trajectory Model Orchestrator Design
 
 English | [简体中文](DESIGN.zh-CN.md)
 
@@ -23,7 +23,7 @@ Existing multi-model cost-reduction patterns each break down on long-horizon cod
 | **Per-turn external classifier** | Judging step difficulty over a 100K-token context has near-zero fault tolerance. Misrouting a single pivotal decision derails dozens of subsequent steps, and a passive router cannot front-load design to make execution easier. |
 | **Isolated-window subagents** | Effective for parallel read-only search or log triage, but splitting tightly coupled multi-file edits across separate context windows incurs cold-start prefill overhead, drops crucial details across summaries, and inflates total turn counts. |
 
-`dsh-plugin-plan-execute` addresses this inside **DeepSeek Harness (`dsh@0.3.x`)** by keeping every participating model on **one shared, append-only session trajectory**, front-loading design onto a read-only **Planner**, offloading routine IO onto a fast **Executor**, and enforcing deterministic runtime checkpoints so execution cannot drift unchecked.
+`dsh-model-orchestrator` addresses this inside **DeepSeek Harness (`dsh@0.3.x`)** by keeping every participating model on **one shared, append-only session trajectory**, front-loading design onto a read-only **Planner**, offloading routine IO onto a fast **Executor**, and enforcing deterministic runtime checkpoints so execution cannot drift unchecked.
 
 ---
 
@@ -32,17 +32,17 @@ Existing multi-model cost-reduction patterns each break down on long-horizon cod
 ### Reshaping the Task Curve on One Trajectory
 
 1. **Read-only front-loading (`plan` phase)**: Every fresh session starts on the configured `planner` model. Mutating file tools are blocked at the runtime boundary, so the Planner investigates the codebase read-only and produces a concrete `<plan>` containing target file paths, key code snippets or contracts, verification commands, and explicit `Re-plan if` stop conditions.
-2. **Same-trajectory handoff (`execute` phase)**: Calling `handoff_to_execute` unlocks file editing and binds the next step to the selected `executor` model via DSH's native `agent.model.select()`. Because both models read from the exact same append-only DSH session log, the Executor sees every file read and tool output already gathered, with zero summary loss.
+2. **Same-trajectory handoff (`execute` phase)**: Calling `delegate_execution` unlocks file editing and binds the next step to the selected `executor` model via DSH's native `agent.model.select()`. Because both models read from the exact same append-only DSH session log, the Executor sees every file read and tool output already gathered, with zero summary loss.
 3. **Optional read-only verification (`review` phase)**: When a `reviewer` role is configured, `request_review` switches the session into a read-only review phase bounded by `maxReviewSteps` to inspect contracts, concurrency, error handling, and security before concluding.
 
 ```text
-          handoff_to_execute(plan, executor?, review_cadence?)
+          delegate_execution(plan, executor?, review_cadence?)
   ┌──────┐ ──────────────────────────────────────────────► ┌─────────┐
   │ PLAN │                                                 │ EXECUTE │
   │(R/O) │ ◄────────────────────────────────────────────── │  (R/W)  │
-  └──┬───┘      handoff_to_lead(reason) / PlanHandback     └────┬────┘
+  └──┬───┘      return_to_lead(reason) / PlanHandback     └────┬────┘
      │ ▲                                                        │
-     │ │  handoff_to_lead(reason)                               │
+     │ │  return_to_lead(reason)                               │
      │ │  or PlanHandback                                       │
      ▼ │                                                        │
   ┌────────┐ ◄──────────────────────────────────────────────────┘
@@ -55,17 +55,17 @@ Existing multi-model cost-reduction patterns each break down on long-horizon cod
 
 Users issue ordinary task prompts ("fix the bug in `retry_budget.py` and make tests pass") without naming modes, models, or handoff tools. Transitions are driven automatically by four runtime mechanisms:
 
-- **System-prompt phase policy (`plan-execute:policy`)**: Dynamically informs the active model of its current phase, remaining step budget, and available target roles.
+- **System-prompt phase policy (`model-orchestrator:policy`)**: Dynamically informs the active model of its current phase, remaining step budget, and available target roles.
 - **Hard tool gate (`ctx.tools.guard()`)**:
-  - In `plan` and `review` phases, mutating tools (`write`, `edit`, `apply_patch`, `str_replace_editor`, `Write`, `Edit`, `MultiEdit` — customizable via `writeTools`) are rejected before execution. Even if the Planner tries to edit files directly, the gate blocks the call and directs it to `handoff_to_execute`.
-  - Whenever `reviewDue` latches in `execute` or `review` phase, **every** tool except `handoff_to_lead` is rejected, compelling the active model to submit a structured status report.
+  - In `plan` and `review` phases, mutating tools (`write`, `edit`, `apply_patch`, `str_replace_editor`, `Write`, `Edit`, `MultiEdit` — customizable via `writeTools`) are rejected before execution. Even if the Planner tries to edit files directly, the gate blocks the call and directs it to `delegate_execution`.
+  - Whenever `reviewDue` latches in `execute` or `review` phase, **every** tool except `return_to_lead` is rejected, compelling the active model to submit a structured status report.
 - **Deterministic `reviewDue` checkpoint triggers**:
   - **Step cadence (`reviewCadence`)**: Defaults to `15` steps in `execute` phase (`maxReviewSteps` defaults to `8` in `review` phase). Tune this to the **Executor's capability margin**: stronger executors drift less and hand back more reliably, allowing larger cadences. Operators may set `reviewCadence: 0` in config to disable periodic checkpoints, whereas model-supplied `review_cadence` overrides must be positive integers (`1..maxAllowedReviewCadence`) so a model can never disable its own supervision gate.
   - **Consecutive tool failures (`failureHandbackThreshold`)**: Defaults to `2` consecutive failed tool runs in `execute` phase (gate denials and handoff tools are excluded; any succeeding tool resets the counter).
   - **User interjection (`reviewOnUserMessage`)**: Defaults to `true`. New user input arriving during `execute` phase latches `reviewDue` at `agent/pre-step` so the Planner evaluates requirement changes first.
 - **`PlanHandback` fallback & anti-reset guard**:
-  - If `reviewDue` is latched and the active model ignores the gate by replying with plain text instead of calling `handoff_to_lead`, `PlanHandback` forcibly switches `agent.model.select(planner)` for the next step and injects a `[plan review]` warning.
-  - Calling `handoff_to_execute` while already in `execute` phase (or `request_review` while in `review` phase) is rejected so an executor cannot reset its own step budget.
+  - If `reviewDue` is latched and the active model ignores the gate by replying with plain text instead of calling `return_to_lead`, `PlanHandback` forcibly switches `agent.model.select(planner)` for the next step and injects a `[plan review]` warning.
+  - Calling `delegate_execution` while already in `execute` phase (or `request_review` while in `review` phase) is rejected so an executor cannot reset its own step budget.
 
 ### Preserving Prefix KV Cache Across Model Switches
 
@@ -86,21 +86,21 @@ Standard `anthropic-messages`, `openai-completions`, and `openai-responses` prov
 ### 1. Install the Plugin
 
 ```bash
-dsh plugin --profile web add /absolute/path/to/dsh-plugin-plan-execute
+dsh plugin --profile web add /absolute/path/to/dsh-model-orchestrator
 ```
 
 ### 2. Configure Roles in `~/.dsh/cordis.patch.yml`
 
-DSH automatically loads `$DSH_HOME/cordis.patch.yml` (`~/.dsh/cordis.patch.yml` for all profiles, or `~/.dsh/profiles/web/cordis.patch.yml` for `web` only). Configure your models in `Settings -> Models` (or directly in `cordis.patch.yml`) and add `plan-execute`:
+DSH automatically loads `$DSH_HOME/cordis.patch.yml` (`~/.dsh/cordis.patch.yml` for all profiles, or `~/.dsh/profiles/web/cordis.patch.yml` for `web` only). Configure your models in `Settings -> Models` (or directly in `cordis.patch.yml`) and add `model-orchestrator`:
 
 ```yaml
-# Disable built-in plan-mode when keeping the default `handoff_to_execute` tool name
+# Disable built-in plan-mode when keeping the default `delegate_execution` tool name
 - id: plan-mode
   disabled: true
 
 - insert:
-    - id: plan-execute
-      name: dsh-plugin-plan-execute
+    - id: model-orchestrator
+      name: dsh-model-orchestrator
       config:
         planner:
           provider: my-provider
@@ -128,7 +128,7 @@ DSH automatically loads `$DSH_HOME/cordis.patch.yml` (`~/.dsh/cordis.patch.yml` 
         maxReviewSteps: 8
         failureHandbackThreshold: 2
         reviewOnUserMessage: true
-        tracePath: ~/.dsh/plan-execute-trace.jsonl
+        tracePath: ~/.dsh/orchestrator-trace.jsonl
 ```
 
 Single-executor shorthand is also supported via `executor: { provider, model, reasoningEffort? }` in place of `executors`.
@@ -146,18 +146,18 @@ For headless batch runs or CI evaluations:
 dsh headless --permission-mode workspace-write --approval-policy never "Fix the failing unit tests"
 ```
 
-### 4. Hot-Swapping Models at Runtime (`/pe` Command & API)
+### 4. Hot-Swapping Models at Runtime (`/orch` Command & API)
 
-To change bound models without editing YAML or restarting `dsh web`, use the built-in `/pe` slash command in the Web/TUI composer (validated against `ctx.llm` catalogs and atomically persisted to `$DSH_HOME/plan-execute-overrides.json`):
+To change bound models without editing YAML or restarting `dsh web`, use the built-in `/orch` slash command in the Web/TUI composer (validated against `ctx.llm` catalogs and atomically persisted to `$DSH_HOME/orchestrator-overrides.json`):
 
-- `/pe status` — inspect current session phase, step count, and bound models
-- `/pe models` — list every registered `<provider>/<model>` route
-- `/pe planner <provider>/<model> [effort]` — switch Planner immediately
-- `/pe executor [tier] <provider>/<model> [effort]` & `/pe default <tier>` — add or switch Executor tiers
-- `/pe reviewer <provider>/<model> [effort] | off` — enable, switch, or disable the Reviewer
-- `/pe cadence <n>` / `/pe phase <plan|execute>` / `/pe reset` — tune cadence, flip phase manually, or restore YAML defaults
+- `/orch status` — inspect current session phase, step count, and bound models
+- `/orch models` — list every registered `<provider>/<model>` route
+- `/orch planner <provider>/<model> [effort]` — switch Planner immediately
+- `/orch executor [tier] <provider>/<model> [effort]` & `/orch default <tier>` — add or switch Executor tiers
+- `/orch reviewer <provider>/<model> [effort] | off` — enable, switch, or disable the Reviewer
+- `/orch cadence <n>` / `/orch phase <plan|execute>` / `/orch reset` — tune cadence, flip phase manually, or restore YAML defaults
 
-Other plugins can also mutate roles via `await ctx.planExecute.updateRoles(patch, { agent })`.
+Other plugins can also mutate roles via `await ctx.modelOrchestrator.updateRoles(patch, { agent })`.
 
 ### Protocol Compatibility Notes
 
@@ -170,9 +170,9 @@ Other plugins can also mutate roles via `await ctx.planExecute.updateRoles(patch
 
 Enable `tracePath` to write non-blocking JSONL records for every phase transition, gate denial, and completed step (capturing `sourceProvider`, `sourceModel`, `activeExecutor`, `inputTokens`, `cacheReadTokens`, `outputTokens`, and `reasoningTokens`).
 
-When benchmarking **Pure Planner** against **Plan-Execute** across 5–10 multi-file tasks, evaluate:
+When benchmarking **Pure Planner** against **Model Orchestrator** across 5–10 multi-file tasks, evaluate:
 
 1. **Task pass rate**: build and test pass rate without human intervention;
 2. **Billed cost**: `(uncached_input * input_price) + (cache_read * cached_input_price) + (output * output_price)` per model rather than raw token totals;
-3. **Planner cache recovery**: `cacheReadTokens / (inputTokens + cacheReadTokens)` on the first Planner step after `handoff_to_lead`;
+3. **Planner cache recovery**: `cacheReadTokens / (inputTokens + cacheReadTokens)` on the first Planner step after `return_to_lead`;
 4. **Gate behavior**: frequency of `plan_mode_gate_denied`, `review_due_latched` (`cadence_cap`, `consecutive_failures`, `user_message`), and `plan_handback` events to tune `reviewCadence`.

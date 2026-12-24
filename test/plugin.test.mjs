@@ -53,8 +53,8 @@ test('resolveConfig applies defaults and validates strictly', () => {
   assert.equal(BASE_CONFIG.failureHandbackThreshold, 2);
   assert.equal(BASE_CONFIG.reviewOnUserMessage, true);
   assert.equal(BASE_CONFIG.blockWriteInLead, true);
-  assert.equal(BASE_CONFIG.exitToolName, 'handoff_to_execute');
-  assert.equal(BASE_CONFIG.enterToolName, 'handoff_to_lead');
+  assert.equal(BASE_CONFIG.exitToolName, 'delegate_execution');
+  assert.equal(BASE_CONFIG.enterToolName, 'return_to_lead');
   assert.equal(BASE_CONFIG.defaultExecutor, 'default');
   assert.equal(BASE_CONFIG.reviewer, null);
   assert.deepEqual(roleToSelection(BASE_CONFIG.planner), {
@@ -147,7 +147,7 @@ test('reviewer role enforces read-only gate, maxReviewSteps, and PlanHandback', 
   assert.equal(cap.action, 'latch_review_due');
   assert.equal(cap.state.reviewDueReason, 'review_step_cap');
   assert.match(evaluateToolGate(cap.state, 'read', MULTI_CONFIG, WRITE_TOOLS), /\[plan review due\]/);
-  assert.equal(evaluateToolGate(cap.state, 'handoff_to_lead', MULTI_CONFIG, WRITE_TOOLS), undefined);
+  assert.equal(evaluateToolGate(cap.state, 'return_to_lead', MULTI_CONFIG, WRITE_TOOLS), undefined);
 
   const hb = onAssistantStepCompleted(cap.state, { calledEnterPlan: false, calledExitPlan: false, calledRequestReview: false }, MULTI_CONFIG);
   assert.equal(hb.action, 'plan_handback');
@@ -174,11 +174,11 @@ test('plan_mode_gate enforces read-only in plan phase and full lock on reviewDue
 
   const latched = latchReviewDue(exec, 'cadence_cap', '[plan review due]').state;
   assert.match(evaluateToolGate(latched, 'read', BASE_CONFIG, WRITE_TOOLS), /\[plan review due\]/);
-  assert.match(evaluateToolGate(latched, 'handoff_to_execute', BASE_CONFIG, WRITE_TOOLS), /\[plan review due\]/);
-  assert.equal(evaluateToolGate(latched, 'handoff_to_lead', BASE_CONFIG, WRITE_TOOLS), undefined);
+  assert.match(evaluateToolGate(latched, 'delegate_execution', BASE_CONFIG, WRITE_TOOLS), /\[plan review due\]/);
+  assert.equal(evaluateToolGate(latched, 'return_to_lead', BASE_CONFIG, WRITE_TOOLS), undefined);
 });
 
-test('exit_plan_mode rejects self-reset, rejects 0 override, and clamps review_cadence', () => {
+test('delegate_execution rejects self-reset, rejects 0 override, and clamps review_cadence', () => {
   const s0 = createInitialState(BASE_CONFIG);
   assert.throws(() => exitPlanMode(s0, { plan: 'Step 1', reviewCadence: 0 }, BASE_CONFIG), /positive integer/);
   const r1 = exitPlanMode(s0, { plan: 'Step 1', reviewCadence: 999 }, BASE_CONFIG);
@@ -272,16 +272,16 @@ test('extractUsage captures cached_tokens and reasoning_tokens; appendTrace writ
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-pe-test-'));
   const traceFile = path.join(tmpDir, 'nested', 'trace.jsonl');
   try {
-    appendTrace(traceFile, { sessionId: 's1', event: 'exit_plan_mode', usage: u });
+    appendTrace(traceFile, { sessionId: 's1', event: 'delegate_execution', usage: u });
     const parsed = JSON.parse(fs.readFileSync(traceFile, 'utf8').trim());
-    assert.equal(parsed.event, 'exit_plan_mode');
+    assert.equal(parsed.event, 'delegate_execution');
     assert.equal(parsed.usage.cacheReadTokens, 50791);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
-test('runtime /pe slash command hot-swaps models, validates catalog, persists overrides, and resets', async () => {
+test('runtime /orch slash command hot-swaps models, validates catalog, persists overrides, and resets', async () => {
   assert.deepEqual(parseRoleSpec('prov/org/model-v2', 'high'), {
     provider: 'prov',
     model: 'org/model-v2',
@@ -308,7 +308,7 @@ test('runtime /pe slash command hot-swaps models, validates catalog, persists ov
       overridesPath: ovrFile,
     });
 
-    // Minimal controller harness matching PlanExecuteController's command surface
+    // Minimal controller harness matching ModelOrchestratorController's command surface
     const controller = {
       baseConfig,
       config: baseConfig,

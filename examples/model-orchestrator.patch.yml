@@ -1,14 +1,14 @@
-# Shared-trajectory Plan-Execute plugin configuration example for DeepSeek Harness (dsh).
+# Shared-trajectory Model Orchestrator plugin configuration example for DeepSeek Harness (dsh).
 # Replace provider, model, and reasoningEffort with any models configured in your DSH profile.
 #
-# Default handoff tools (`handoff_to_execute`, `handoff_to_lead`) do not collide with built-in `plan-mode`.
+# Default handoff tools (`delegate_execution`, `return_to_lead`) do not collide with built-in `plan-mode`.
 # You may optionally disable `plan-mode` if you don't want two separate planning flows active at once.
 - id: plan-mode
   disabled: true
 
 - insert:
-    - id: plan-execute
-      name: dsh-plugin-plan-execute
+    - id: model-orchestrator
+      name: dsh-model-orchestrator
       config:
         planner:
           provider: <your-planner-provider>
@@ -39,4 +39,4 @@
         reviewOnUserMessage: true          # Latch reviewDue if user sends new input during execute phase
         initSessionWithPlanner: true
         injectGuidance: true
-        tracePath: ~/.dsh/plan-execute-trace.jsonl
+        tracePath: ~/.dsh/orchestrator-trace.jsonl

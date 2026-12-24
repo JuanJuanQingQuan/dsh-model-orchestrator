@@ -69,7 +69,7 @@ function makeNoticeMessage(text) {
   return createUserMessage({
     content: [{ type: 'text', text }],
     source: {
-      kind: 'plan-execute',
+      kind: 'model-orchestrator',
       form: 'notice',
       summary: text.slice(0, 120),
     },
@@ -189,21 +189,21 @@ function renderPolicyText(state, config) {
 }
 
 /**
- * Cordis host service wiring the pure Plan-Execute state machine into DSH 0.3.x:
- * - `ctx.tools.register` for static handoff tools (`exit_plan_mode`, `enter_plan_mode`, optional `request_review`);
+ * Cordis host service wiring the pure Model Orchestrator state machine into DSH 0.3.x:
+ * - `ctx.tools.register` for static handoff tools (`delegate_execution`, `return_to_lead`, optional `request_review`);
  * - `ctx.tools.guard` for hard read-only and `reviewDue` enforcement;
  * - `ctx.systemPrompt.section` for compact per-phase role guidance;
- * - `ctx.commands.register` (optional) for zero-token `/pe` runtime model switching;
+ * - `ctx.commands.register` (optional) for zero-token `/orch` runtime model switching;
  * - `agent/*`, `tools/result`, and `session/event` listeners for lifecycle, failure tracking, and `PlanHandback`.
  */
-export class PlanExecuteController extends Service {
+export class ModelOrchestratorController extends Service {
   static inject = ['tools', 'systemPrompt', 'agents'];
 
   constructor(ctx, rawConfig) {
-    super(ctx, 'planExecute');
+    super(ctx, 'modelOrchestrator');
     this.baseConfig = resolveConfig(rawConfig);
     this.overridesFilePath = this.baseConfig.overridesPath === undefined
-      ? (typeof ctx.dshHomePath === 'function' ? ctx.dshHomePath('plan-execute-overrides.json') : null)
+      ? (typeof ctx.dshHomePath === 'function' ? ctx.dshHomePath('orchestrator-overrides.json') : null)
       : this.baseConfig.overridesPath;
     this.overrides = loadOverridesFile(this.overridesFilePath, ctx.logger) ?? {};
     this.config = applyConfigOverrides(this.baseConfig, this.overrides);
@@ -236,7 +236,7 @@ export class PlanExecuteController extends Service {
         if (!this.appendWarned) {
           this.appendWarned = true;
           this.ctx.logger?.warn?.(
-            'dsh-plugin-plan-execute: session.append(%s) unsupported; continuing with in-memory state: %s',
+            'dsh-model-orchestrator: session.append(%s) unsupported; continuing with in-memory state: %s',
             PLAN_EXECUTE_EVENT,
             err?.message ?? err,
           );
@@ -406,7 +406,7 @@ export class PlanExecuteController extends Service {
   }
 
   /**
-   * Manually switch an active session's phase via `/pe phase <plan|execute> [executor]`.
+   * Manually switch an active session's phase via `/orch phase <plan|execute> [executor]`.
    */
   switchSessionPhase(agent, targetPhase, executorArg) {
     const current = this.getState(agent.session.id);
@@ -523,7 +523,7 @@ export class PlanExecuteController extends Service {
 
   registerTools() {
     const self = this;
-    // Keep parameter schema static (`type: 'string'` without a fixed enum) so runtime `/pe executor`
+    // Keep parameter schema static (`type: 'string'` without a fixed enum) so runtime `/orch executor`
     // additions never invalidate prompt-cache tool schemas.
     const exitParameters = {
       brief: {
@@ -684,7 +684,7 @@ export class PlanExecuteController extends Service {
       this.ctx.inject(['commands'], (cmdCtx) => {
         cmdCtx.commands.register({
           name: cmdName,
-          description: 'Inspect or hot-switch Plan-Execute lead/executor/reviewer models and step cadence',
+          description: 'Inspect or hot-switch Model Orchestrator lead/executor/reviewer models and step cadence',
           input: {
             hint: '[status | models | planner <p>/<m> [effort] | executor [name] <p>/<m> [effort] | default <name> | reviewer <p>/<m>|off | cadence <n> | phase <lead|execute> | reset]',
           },
@@ -702,8 +702,8 @@ export class PlanExecuteController extends Service {
         ? ctx.systemPrompt.getSectionOrder('PLAN_POLICY') + 2
         : 202;
       ctx.systemPrompt.section({
-        name: 'plan-execute:policy',
-        retirement: 'Plan-Execute orchestration is no longer active.',
+        name: 'model-orchestrator:policy',
+        retirement: 'Model Orchestrator orchestration is no longer active.',
         order,
         text: (context) => {
           if (!context?.agent) return '';
@@ -828,4 +828,4 @@ export class PlanExecuteController extends Service {
   }
 }
 
-export default PlanExecuteController;
+export default ModelOrchestratorController;

@@ -2,7 +2,7 @@
  * Durable session event type appended on phase transitions and checkpoint latches.
  * Kept compact so resuming a long session replays quickly without bloating logs.
  */
-export const PLAN_EXECUTE_EVENT = 'plan-execute/state';
+export const PLAN_EXECUTE_EVENT = 'model-orchestrator/state';
 
 /**
  * Build initial per-session orchestration state.
@@ -27,7 +27,7 @@ export function createInitialState(config) {
 }
 
 /**
- * Resolve per-plan `review_cadence` passed to `exit_plan_mode`.
+ * Resolve per-plan `review_cadence` passed to `delegate_execution`.
  * Only operator config may set `0` to disable periodic checkpoints; model-supplied
  * overrides must be positive integers (`>= 1`) so the model cannot turn off supervision.
  */
@@ -60,7 +60,7 @@ export function resolveExecutorName(requested, config) {
 }
 
 /**
- * Transition `plan` (or `review`) -> `execute` on `exit_plan_mode`.
+ * Transition `plan` (or `review`) -> `execute` on `delegate_execution`.
  * Intentionally rejects calls while already in `execute` so the executor model
  * cannot reset `execInvocations` or bypass its own `review_cadence` ceiling.
  */
@@ -140,7 +140,7 @@ export function requestReview(state, { scope, summary }, config, now = Date.now(
 }
 
 /**
- * Execute or Review -> Plan transition triggered by `enter_plan_mode(reason)`.
+ * Execute or Review -> Plan transition triggered by `return_to_lead(reason)`.
  */
 export function enterPlanMode(state, { reason }, config, now = Date.now()) {
   if (state.phase === 'plan') {
@@ -176,7 +176,7 @@ export function enterPlanMode(state, { reason }, config, now = Date.now()) {
 /**
  * Stage-1 checkpoint enforcement: latch `reviewDue=true` without switching models yet.
  * Keeping the active model for one final turn lets `plan_mode_gate` block every tool
- * except `enter_plan_mode`, compelling a structured status report before the planner
+ * except `return_to_lead`, compelling a structured status report before the planner
  * resumes. If that turn produces plain text instead, `onAssistantStepCompleted` triggers
  * Stage-2 `PlanHandback` to forcibly switch control back to `planner`.
  */
@@ -199,7 +199,7 @@ export function latchReviewDue(state, reason, noticeText) {
  * Advance invocation counters after each `assistant/message` completes.
  * Skips counting when the same message already invoked a handoff tool so voluntary
  * transitions are not raced by a step-cap latch. If `reviewDue` was already latched
- * and the active model emitted plain text instead of calling `enter_plan_mode`,
+ * and the active model emitted plain text instead of calling `return_to_lead`,
  * triggers `PlanHandback` to forcibly switch control back to `planner`.
  */
 export function onAssistantStepCompleted(state, { calledEnterPlan, calledExitPlan, calledRequestReview }, config, now = Date.now()) {
@@ -300,7 +300,7 @@ export function onToolOutcome(state, { toolName, isError, isGateDenial }, config
  * Returns a model-facing denial string or undefined if allowed.
  */
 export function evaluateToolGate(state, toolName, config, writeToolSet) {
-  // reviewDue latched in execute or review: refuse every tool except enter_plan_mode.
+  // reviewDue latched in execute or review: refuse every tool except return_to_lead.
   if (state.phase !== 'plan' && state.reviewDue) {
     if (toolName !== config.enterToolName) {
       return (

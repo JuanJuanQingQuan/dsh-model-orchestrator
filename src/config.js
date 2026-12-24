@@ -43,27 +43,27 @@ const ALLOWED_ROLE_KEYS = new Set(['provider', 'model', 'reasoningEffort', 'desc
 
 function assertPlainObject(value, label) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    throw new Error(`plan-execute config: ${label} must be a plain object`);
+    throw new Error(`model-orchestrator config: ${label} must be a plain object`);
   }
 }
 
 function assertNonEmptyString(value, label) {
   if (typeof value !== 'string' || value.trim() === '') {
-    throw new Error(`plan-execute config: ${label} must be a non-empty string`);
+    throw new Error(`model-orchestrator config: ${label} must be a non-empty string`);
   }
   return value.trim();
 }
 
 function assertNonNegativeInt(value, label) {
   if (!Number.isInteger(value) || value < 0) {
-    throw new Error(`plan-execute config: ${label} must be a non-negative integer`);
+    throw new Error(`model-orchestrator config: ${label} must be a non-negative integer`);
   }
   return value;
 }
 
 function assertPositiveInt(value, label) {
   if (!Number.isInteger(value) || value <= 0) {
-    throw new Error(`plan-execute config: ${label} must be a positive integer`);
+    throw new Error(`model-orchestrator config: ${label} must be a positive integer`);
   }
   return value;
 }
@@ -72,7 +72,7 @@ export function resolveRole(raw, label) {
   assertPlainObject(raw, label);
   for (const key of Object.keys(raw)) {
     if (!ALLOWED_ROLE_KEYS.has(key)) {
-      throw new Error(`plan-execute config: unknown key ${label}.${key}`);
+      throw new Error(`model-orchestrator config: unknown key ${label}.${key}`);
     }
   }
   const role = {
@@ -99,17 +99,17 @@ function resolveExecutors(raw) {
   const hasMap = raw.executors !== undefined;
 
   if (!hasSingle && !hasMap) {
-    throw new Error('plan-execute config: must provide either `executor` or `executors`');
+    throw new Error('model-orchestrator config: must provide either `executor` or `executors`');
   }
   if (hasSingle && hasMap) {
-    throw new Error('plan-execute config: specify either `executor` or `executors`, not both');
+    throw new Error('model-orchestrator config: specify either `executor` or `executors`, not both');
   }
 
   if (hasSingle) {
     const single = resolveRole(raw.executor, 'executor');
     const executors = Object.freeze({ default: single });
     if (raw.defaultExecutor !== undefined && raw.defaultExecutor !== 'default') {
-      throw new Error('plan-execute config: defaultExecutor must be "default" when using single `executor`');
+      throw new Error('model-orchestrator config: defaultExecutor must be "default" when using single `executor`');
     }
     return { executors, defaultExecutor: 'default', executor: single };
   }
@@ -117,7 +117,7 @@ function resolveExecutors(raw) {
   assertPlainObject(raw.executors, 'executors');
   const keys = Object.keys(raw.executors);
   if (keys.length === 0) {
-    throw new Error('plan-execute config: `executors` must define at least one named executor');
+    throw new Error('model-orchestrator config: `executors` must define at least one named executor');
   }
   const built = {};
   for (const key of keys) {
@@ -132,20 +132,20 @@ function resolveExecutors(raw) {
       : Object.keys(executors)[0];
   if (!Object.hasOwn(executors, defaultExecutor)) {
     throw new Error(
-      `plan-execute config: defaultExecutor "${defaultExecutor}" not found in executors (${Object.keys(executors).join(', ')})`,
+      `model-orchestrator config: defaultExecutor "${defaultExecutor}" not found in executors (${Object.keys(executors).join(', ')})`,
     );
   }
   return { executors, defaultExecutor, executor: executors[defaultExecutor] };
 }
 
 /**
- * Validate and normalize Plan-Execute config.
+ * Validate and normalize Model Orchestrator config.
  */
 export function resolveConfig(raw) {
   assertPlainObject(raw, 'root');
   for (const key of Object.keys(raw)) {
     if (!ALLOWED_TOP_KEYS.has(key)) {
-      throw new Error(`plan-execute config: unknown key "${key}"`);
+      throw new Error(`model-orchestrator config: unknown key "${key}"`);
     }
   }
 
@@ -165,7 +165,7 @@ export function resolveConfig(raw) {
 
   if (reviewCadence > maxAllowedReviewCadence) {
     throw new Error(
-      `plan-execute config: reviewCadence (${reviewCadence}) cannot exceed maxAllowedReviewCadence (${maxAllowedReviewCadence})`,
+      `model-orchestrator config: reviewCadence (${reviewCadence}) cannot exceed maxAllowedReviewCadence (${maxAllowedReviewCadence})`,
     );
   }
 
@@ -190,7 +190,7 @@ export function resolveConfig(raw) {
   let writeTools = DEFAULT_WRITE_TOOLS;
   if (raw.writeTools !== undefined) {
     if (!Array.isArray(raw.writeTools)) {
-      throw new Error('plan-execute config: writeTools must be an array of tool names');
+      throw new Error('model-orchestrator config: writeTools must be an array of tool names');
     }
     writeTools = Object.freeze(
       raw.writeTools.map((name, i) => assertNonEmptyString(name, `writeTools[${i}]`)),
@@ -198,37 +198,37 @@ export function resolveConfig(raw) {
   }
 
   // Named after the actual division of labor (high-intelligence decisions vs routine high-IO execution),
-  // avoiding the misleading "plan mode = prose-only doc" framing and colliding with built-in `exit_plan_mode`.
+  // avoiding the misleading "plan mode = prose-only doc" framing and colliding with built-in `delegate_execution`.
   const exitToolName = raw.exitToolName === undefined
-    ? 'handoff_to_execute'
+    ? 'delegate_execution'
     : assertNonEmptyString(raw.exitToolName, 'exitToolName');
   const enterToolName = raw.enterToolName === undefined
-    ? 'handoff_to_lead'
+    ? 'return_to_lead'
     : assertNonEmptyString(raw.enterToolName, 'enterToolName');
   const reviewToolName = raw.reviewToolName === undefined
     ? 'request_review'
     : assertNonEmptyString(raw.reviewToolName, 'reviewToolName');
 
-  // Validate all three tool names as distinct up front so enabling `reviewer` later via `/pe`
+  // Validate all three tool names as distinct up front so enabling `reviewer` later via `/orch`
   // cannot collide with an already-registered handoff tool.
   const names = [exitToolName, enterToolName, reviewToolName];
   if (new Set(names).size !== names.length) {
-    throw new Error('plan-execute config: tool names (exitToolName, enterToolName, reviewToolName) must all differ');
+    throw new Error('model-orchestrator config: tool names (exitToolName, enterToolName, reviewToolName) must all differ');
   }
 
   // Slash command name (lowercase, no leading slash); set `false` or `""` to disable command registration.
-  let commandName = 'pe';
+  let commandName = 'orch';
   if (raw.commandName === false || raw.commandName === null || raw.commandName === '') {
     commandName = null;
   } else if (raw.commandName !== undefined) {
     const cleaned = assertNonEmptyString(raw.commandName, 'commandName').replace(/^\/+/, '').toLowerCase();
     if (!/^[a-z0-9][a-z0-9_-]*$/.test(cleaned)) {
-      throw new Error(`plan-execute config: invalid commandName "${raw.commandName}"`);
+      throw new Error(`model-orchestrator config: invalid commandName "${raw.commandName}"`);
     }
     commandName = cleaned;
   }
 
-  // `undefined` defers to `$DSH_HOME/plan-execute-overrides.json` once Cordis mounts;
+  // `undefined` defers to `$DSH_HOME/orchestrator-overrides.json` once Cordis mounts;
   // explicit `false` / `null` / `""` opts out of persistence entirely.
   let overridesPath;
   if (raw.overridesPath === false || raw.overridesPath === null || raw.overridesPath === '') {
@@ -278,7 +278,7 @@ export function resolveConfig(raw) {
 
 /**
  * Merge runtime role/cadence overrides onto the resolved base YAML config and re-validate.
- * Re-validating through `resolveConfig` guarantees `/pe` commands obey the same invariants
+ * Re-validating through `resolveConfig` guarantees `/orch` commands obey the same invariants
  * (non-empty strings, cadence bounds, distinct tool names) as static startup config.
  * Passing `null` for `reviewer` or an executor key explicitly deletes it.
  */

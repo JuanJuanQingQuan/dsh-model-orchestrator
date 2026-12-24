@@ -1,7 +1,7 @@
 {
-  "name": "dsh-plugin-plan-execute",
+  "name": "dsh-model-orchestrator",
   "version": "0.1.0",
-  "description": "General-purpose shared-trajectory Plan-Execute model orchestration plugin for DeepSeek Harness (dsh)",
+  "description": "General-purpose shared-trajectory Model Orchestrator model orchestration plugin for DeepSeek Harness (dsh)",
   "type": "module",
   "main": "./src/index.js",
   "types": "./types/index.d.ts",

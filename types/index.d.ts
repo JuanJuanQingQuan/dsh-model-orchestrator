@@ -8,11 +8,11 @@ export interface ModelRoleConfig {
   description?: string;
 }
 
-export interface PlanExecuteConfig {
+export interface ModelOrchestratorConfig {
   planner: ModelRoleConfig;
   /** Single executor shorthand (mutually exclusive with `executors`). */
   executor?: ModelRoleConfig;
-  /** Named executor roles selectable by `exit_plan_mode(plan, executor?)`. */
+  /** Named executor roles selectable by `delegate_execution(plan, executor?)`. */
   executors?: Record<string, ModelRoleConfig>;
   /** Default executor key when `executors` is specified. */
   defaultExecutor?: string;
@@ -28,19 +28,19 @@ export interface PlanExecuteConfig {
   exitToolName?: string;
   enterToolName?: string;
   reviewToolName?: string;
-  /** Slash command name registered on `ctx.commands` (default `'pe'`; `false` disables). */
+  /** Slash command name registered on `ctx.commands` (default `'orch'`; `false` disables). */
   commandName?: string | false | null;
-  /** JSON file persisting `/pe` runtime overrides (default `$DSH_HOME/plan-execute-overrides.json`; `false` disables). */
+  /** JSON file persisting `/orch` runtime overrides (default `$DSH_HOME/orchestrator-overrides.json`; `false` disables). */
   overridesPath?: string | false | null;
   initSessionWithPlanner?: boolean;
   injectGuidance?: boolean;
   tracePath?: string | null;
 }
 
-export type PlanExecutePhase = 'plan' | 'execute' | 'review';
+export type ModelOrchestratorPhase = 'plan' | 'execute' | 'review';
 
-export interface PlanExecuteState {
-  phase: PlanExecutePhase;
+export interface ModelOrchestratorState {
+  phase: ModelOrchestratorPhase;
   activeExecutor: string | null;
   execInvocations: number;
   reviewInvocations: number;
@@ -64,10 +64,10 @@ export interface RoleOverridePatch {
   failureHandbackThreshold?: number;
 }
 
-export declare const PLAN_EXECUTE_EVENT = 'plan-execute/state';
+export declare const PLAN_EXECUTE_EVENT = 'model-orchestrator/state';
 export declare const DEFAULT_WRITE_TOOLS: readonly string[];
 
-export declare function resolveConfig(raw: PlanExecuteConfig): Readonly<{
+export declare function resolveConfig(raw: ModelOrchestratorConfig): Readonly<{
   planner: Readonly<ModelRoleConfig>;
   executor: Readonly<ModelRoleConfig>;
   executors: Readonly<Record<string, Readonly<ModelRoleConfig>>>;
@@ -89,14 +89,14 @@ export declare function resolveConfig(raw: PlanExecuteConfig): Readonly<{
   tracePath: string | null;
 }>;
 
-export declare class PlanExecuteController {
+export declare class ModelOrchestratorController {
   static inject: string[];
-  constructor(ctx: Context, rawConfig: PlanExecuteConfig);
+  constructor(ctx: Context, rawConfig: ModelOrchestratorConfig);
   getConfig(): ReturnType<typeof resolveConfig>;
-  getState(sessionId: string): PlanExecuteState;
+  getState(sessionId: string): ModelOrchestratorState;
   updateRoles(patch: RoleOverridePatch, options?: { agent?: Agent | null; persist?: boolean }): Promise<ReturnType<typeof resolveConfig>>;
   resetRoles(options?: { agent?: Agent | null; persist?: boolean }): Promise<ReturnType<typeof resolveConfig>>;
   switchSessionPhase(agent: Agent, targetPhase: 'plan' | 'execute', executorArg?: string): Readonly<ModelRoleConfig>;
 }
 
-export default PlanExecuteController;
+export default ModelOrchestratorController;

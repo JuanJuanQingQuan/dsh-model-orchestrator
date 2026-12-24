@@ -29,7 +29,7 @@ export function loadOverridesFile(filePath, logger) {
     const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
     return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null;
   } catch (err) {
-    logger?.warn?.('dsh-plugin-plan-execute: failed to read overrides at %s: %s', filePath, err?.message ?? err);
+    logger?.warn?.('dsh-model-orchestrator: failed to read overrides at %s: %s', filePath, err?.message ?? err);
     return null;
   }
 }
@@ -63,7 +63,7 @@ export function removeOverridesFile(filePath) {
 export function formatStatusReport(controller, sessionId, cmdName) {
   const cfg = controller.config;
   const st = sessionId ? controller.getState(sessionId) : null;
-  const lines = ['[Plan-Execute Status]'];
+  const lines = ['[Model Orchestrator Status]'];
 
   if (st) {
     const phaseExtra = st.phase === 'execute'
@@ -166,11 +166,11 @@ async function validateModelIfPossible(ctx, role) {
 }
 
 /**
- * Execute a `/pe ...` slash command line against PlanExecuteController.
+ * Execute a `/orch ...` slash command line against ModelOrchestratorController.
  * @returns {Promise<{kind: 'success' | 'error', text: string}>}
  */
 export async function handleSlashCommand(controller, { agent, rawInput }) {
-  const cmdName = controller.config.commandName || 'pe';
+  const cmdName = controller.config.commandName || 'orch';
   const tokens = String(rawInput ?? '').trim().split(/\s+/).filter(Boolean);
   const sub = (tokens[0] ?? 'status').toLowerCase();
 

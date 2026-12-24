@@ -1,18 +1,18 @@
-# dsh-plugin-plan-execute
+# dsh-model-orchestrator
 
 [English](README.md) | 简体中文
 
-面向 **DeepSeek Harness（`dsh@0.3.x`）** 的零依赖**同轨迹多模型编排（Plan-Execute）**插件。
+面向 **DeepSeek Harness（`dsh@0.3.x`）** 的零依赖**同轨迹多模型编排（Model Orchestrator）**插件。
 
-长程任务里每一步需要的智能并不均匀：真正需要高智能决策（根因定位、方案取舍、接口契约、核心代码片段与纠偏）的只占一两成，剩下八九成都是按既定思路推进的常规执行（编码场景里常见如读文件、批量改码、跑构建单测、翻日志）。`dsh-plugin-plan-execute` 按**智能需求**拆分，而非机械区分「计划文档 vs 写代码」：让强模型（`planner`）在 `lead` 阶段想清楚并直接给出关键代码片段，再把常规执行交给高速执行模型（`executor` / `executors`，以及可选的只读 `reviewer`），全程共用**同一条只追加的会话轨迹**，通过 DSH 原生 `agent.model.select()` 按步接力，并用运行时硬门控管住步数上限与错误累积。
+长程任务里每一步需要的智能并不均匀：真正需要高智能决策（根因定位、方案取舍、接口契约、核心代码片段与纠偏）的只占一两成，剩下八九成都是按既定思路推进的常规执行（编码场景里常见如读文件、批量改码、跑构建单测、翻日志）。`dsh-model-orchestrator` 按**智能需求**拆分，而非机械区分「计划文档 vs 写代码」：让强模型（`planner`）在 `lead` 阶段想清楚并直接给出关键代码片段，再把常规执行交给高速执行模型（`executor` / `executors`，以及可选的只读 `reviewer`），全程共用**同一条只追加的会话轨迹**，通过 DSH 原生 `agent.model.select()` 按步接力，并用运行时硬门控管住步数上限与错误累积。
 
 完整背景、原理、缓存分析与评测方法见设计方案：[docs/DESIGN.zh-CN.md](docs/DESIGN.zh-CN.md) | [docs/DESIGN.md](docs/DESIGN.md)。
 
 ## 核心能力
 
 - **同轨迹无损接力，不挑厂商**：支持 DSH 里配置的任意模型组合。所有角色共用同一条会话历史与静态工具表，既避开了独立子窗口的摘要丢细节问题，又能保住各自的前缀 KV Cache。
-- **用户照常提问，后台自动切换**：无需在提问里写任何模式名或工具名。新会话默认落在只读 `plan` 态，写文件工具被 `ctx.tools.guard()` 硬拦截；强模型看完源码后自然调用 `handoff_to_execute` 附带 `<plan>` 交棒给执行模型。
-- **硬门控防跑偏（`reviewDue` + `PlanHandback`）**：执行步数触达 `reviewCadence`（默认 `15` 步）、工具连续报错达 `failureHandbackThreshold`（默认 `2` 次）或用户中途插话时，自动锁死除 `handoff_to_lead` 外的全部工具要求汇报；假如模型无视门控只回纯文本，`PlanHandback` 会直接强切回强模型。
+- **用户照常提问，后台自动切换**：无需在提问里写任何模式名或工具名。新会话默认落在只读 `plan` 态，写文件工具被 `ctx.tools.guard()` 硬拦截；强模型看完源码后自然调用 `delegate_execution` 附带 `<plan>` 交棒给执行模型。
+- **硬门控防跑偏（`reviewDue` + `PlanHandback`）**：执行步数触达 `reviewCadence`（默认 `15` 步）、工具连续报错达 `failureHandbackThreshold`（默认 `2` 次）或用户中途插话时，自动锁死除 `return_to_lead` 外的全部工具要求汇报；假如模型无视门控只回纯文本，`PlanHandback` 会直接强切回强模型。
 - **支持多档执行模型与只读审查员**：可配单个 `executor`，也可配 `executors` 按任务轻重选档位，还可加配只读 `reviewer`（自动注册 `request_review`）。
 - **状态可恢复，账单可追踪**：阶段状态随会话事件落盘并在 Resume 时重放；开启 `tracePath` 可将每次切换、门控拦截及输入/缓存命中/输出/思考 Token 写入 JSONL。
 
@@ -21,21 +21,21 @@
 ### 安装插件到目标 Profile
 
 ```bash
-dsh plugin --profile web add /absolute/path/to/dsh-plugin-plan-execute
+dsh plugin --profile web add /absolute/path/to/dsh-model-orchestrator
 ```
 
 ### 写入默认配置 `~/.dsh/cordis.patch.yml`
 
-DSH 启动时会自动读取 `~/.dsh/cordis.patch.yml`（全局生效；只对 Web 生效则写入 `~/.dsh/profiles/web/cordis.patch.yml`）。先在 Web 界面 `Settings -> Models` 或配置文件里填好模型，再启用 `plan-execute`（完整示例见 [examples/plan-execute.patch.yml](examples/plan-execute.patch.yml)）：
+DSH 启动时会自动读取 `~/.dsh/cordis.patch.yml`（全局生效；只对 Web 生效则写入 `~/.dsh/profiles/web/cordis.patch.yml`）。先在 Web 界面 `Settings -> Models` 或配置文件里填好模型，再启用 `model-orchestrator`（完整示例见 [examples/model-orchestrator.patch.yml](examples/model-orchestrator.patch.yml)）：
 
 ```yaml
-# 保留默认 handoff_to_execute 工具名时，关掉内置 plan-mode 避免重名
+# 保留默认 delegate_execution 工具名时，关掉内置 plan-mode 避免重名
 - id: plan-mode
   disabled: true
 
 - insert:
-    - id: plan-execute
-      name: dsh-plugin-plan-execute
+    - id: model-orchestrator
+      name: dsh-model-orchestrator
       config:
         planner:
           provider: <your-planner-provider>
@@ -56,7 +56,7 @@ DSH 启动时会自动读取 `~/.dsh/cordis.patch.yml`（全局生效；只对 W
         reviewCadence: 15
         failureHandbackThreshold: 2
         reviewOnUserMessage: true
-        tracePath: ~/.dsh/plan-execute-trace.jsonl
+        tracePath: ~/.dsh/orchestrator-trace.jsonl
 ```
 
 只有一个执行模型时，可直接把 `executors` 换成 `executor: { provider, model, reasoningEffort? }`。
@@ -68,23 +68,23 @@ dsh --profile web --dump-config
 dsh web
 ```
 
-## 运行时用 `/pe` 命令热换模型
+## 运行时用 `/orch` 命令热换模型
 
-在 DSH Web 或 TUI 聊天框里直接输入 `/pe`，无需改 YAML 或重启即可实时查看、切换各角色绑定（由宿主直接执行，零 Token 开销，会自动校验 `ctx.llm` 模型目录并原子写入 `$DSH_HOME/plan-execute-overrides.json`）：
+在 DSH Web 或 TUI 聊天框里直接输入 `/orch`，无需改 YAML 或重启即可实时查看、切换各角色绑定（由宿主直接执行，零 Token 开销，会自动校验 `ctx.llm` 模型目录并原子写入 `$DSH_HOME/orchestrator-overrides.json`）：
 
 ```text
-/pe status                                        查看当前会话阶段、步数与绑定模型
-/pe models                                        列出当前 DSH 已挂载的全部 <provider>/<model>
-/pe planner <provider>/<model> [effort]           热切换规划模型
-/pe executor [档位名] <provider>/<model> [effort] 修改默认执行模型或新增、更新命名档位
-/pe default <档位名>                              切换默认执行档位
-/pe reviewer <provider>/<model> [effort] | off    开启、更换或关闭只读审查角色
-/pe cadence <n>                                   调整周期复查步数上限（0 关闭周期复查）
-/pe phase <plan|execute> [档位名]                 手动翻转当前会话阶段
-/pe reset                                         清空持久化覆盖项并恢复 YAML 初始配置
+/orch status                                        查看当前会话阶段、步数与绑定模型
+/orch models                                        列出当前 DSH 已挂载的全部 <provider>/<model>
+/orch planner <provider>/<model> [effort]           热切换规划模型
+/orch executor [档位名] <provider>/<model> [effort] 修改默认执行模型或新增、更新命名档位
+/orch default <档位名>                              切换默认执行档位
+/orch reviewer <provider>/<model> [effort] | off    开启、更换或关闭只读审查角色
+/orch cadence <n>                                   调整周期复查步数上限（0 关闭周期复查）
+/orch phase <plan|execute> [档位名]                 手动翻转当前会话阶段
+/orch reset                                         清空持久化覆盖项并恢复 YAML 初始配置
 ```
 
-其他 DSH 插件也可以直接调用 `ctx.planExecute.updateRoles(patch, { agent })` 与 `ctx.planExecute.resetRoles({ agent })`。
+其他 DSH 插件也可以直接调用 `ctx.modelOrchestrator.updateRoles(patch, { agent })` 与 `ctx.modelOrchestrator.resetRoles({ agent })`。
 
 ## 配置项说明
 
@@ -92,7 +92,7 @@ dsh web
 | --- | --- | --- | --- |
 | `planner` | 是 | — | `{ provider, model, reasoningEffort?, description? }` |
 | `executor` | 二选一 | — | 单执行模型简写（与 `executors` 互斥） |
-| `executors` | 二选一 | — | 命名执行模型表，由 `handoff_to_execute` 按需选用 |
+| `executors` | 二选一 | — | 命名执行模型表，由 `delegate_execution` 按需选用 |
 | `defaultExecutor` | 否 | `'default'` 或首项 | 使用 `executors` 时的默认执行键名 |
 | `reviewer` | 否 | `null` | 可选只读审查角色（配置后注册 `request_review`） |
 | `reviewCadence` | 否 | `15` | 执行步数周期上限（配置文件设 `0` 可关闭；模型传参覆盖必须 `>= 1`） |
@@ -101,13 +101,13 @@ dsh web
 | `failureHandbackThreshold` | 否 | `2` | 连续工具报错触发复查的阈值（`0` 关闭） |
 | `reviewOnUserMessage` | 否 | `true` | 执行阶段收到用户新消息时立即锁存复查 |
 | `writeTools` | 否 | 内置列表 | `plan` 与 `review` 阶段禁止调用的写工具名列表 |
-| `exitToolName` | 否 | `handoff_to_execute` | 切换到执行模型的工具名 |
-| `enterToolName` | 否 | `handoff_to_lead` | 交回 `planner` 的工具名 |
+| `exitToolName` | 否 | `delegate_execution` | 切换到执行模型的工具名 |
+| `enterToolName` | 否 | `return_to_lead` | 交回 `planner` 的工具名 |
 | `reviewToolName` | 否 | `request_review` | 切换到 `reviewer` 的工具名 |
 | `commandName` | 否 | `'pe'` | Web/TUI 注册的斜杠命令名（设为 `false` 可关闭） |
-| `overridesPath` | 否 | `$DSH_HOME/plan-execute-overrides.json` | `/pe` 运行时覆盖项的持久化文件路径（设为 `false` 可关闭） |
+| `overridesPath` | 否 | `$DSH_HOME/orchestrator-overrides.json` | `/orch` 运行时覆盖项的持久化文件路径（设为 `false` 可关闭） |
 | `initSessionWithPlanner` | 否 | `true` | 新会话创建时自动选中 `planner` |
-| `injectGuidance` | 否 | `true` | 自动注入 `plan-execute:policy` 系统提示段落 |
+| `injectGuidance` | 否 | `true` | 自动注入 `model-orchestrator:policy` 系统提示段落 |
 | `tracePath` | 否 | `null` | JSONL 观测日志路径（支持 `~/`） |
 
 ## 本地开发与测试
