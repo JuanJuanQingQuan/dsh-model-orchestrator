@@ -1,0 +1,466 @@
+import { Service } from '@deepseek-ai/cordis';
+import { createUserMessage } from '@deepseek-ai/dsh-llm';
+import { ToolArgsError, ToolContextUnavailableError, defineTool } from '@deepseek-ai/dsh-tools';
+import { DEFAULT_WRITE_TOOLS, formatRole, resolveConfig, roleToSelection } from './config.js';
+import {
+  PLAN_EXECUTE_EVENT,
+  consumePendingNotice,
+  createInitialState,
+  enterPlanMode,
+  evaluateToolGate,
+  exitPlanMode,
+  latchReviewDue,
+  onAssistantStepCompleted,
+  onToolOutcome,
+  replayStateFromEvents,
+  toEventPayload,
+} from './state.js';
+import { appendTrace, extractUsage } from './trace.js';
+
+export { DEFAULT_WRITE_TOOLS, resolveConfig, roleToSelection, formatRole } from './config.js';
+export {
+  PLAN_EXECUTE_EVENT,
+  createInitialState,
+  exitPlanMode,
+  enterPlanMode,
+  latchReviewDue,
+  onAssistantStepCompleted,
+  onToolOutcome,
+  evaluateToolGate,
+  consumePendingNotice,
+  replayStateFromEvents,
+} from './state.js';
+export { appendTrace, extractUsage } from './trace.js';
+
+function makeNoticeMessage(text) {
+  return createUserMessage({
+    content: [{ type: 'text', text }],
+    source: {
+      kind: 'plan-execute',
+      form: 'notice',
+      summary: text.slice(0, 120),
+    },
+  });
+}
+
+function inspectHandoffCalls(event, config) {
+  const content = event?.message?.content ?? event?.content;
+  if (!Array.isArray(content)) return { calledEnterPlan: false, calledExitPlan: false };
+  let calledEnterPlan = false;
+  let calledExitPlan = false;
+  for (const block of content) {
+    if (!block || block.type !== 'tool-call') continue;
+    if (block.name === config.enterToolName) calledEnterPlan = true;
+    if (block.name === config.exitToolName) calledExitPlan = true;
+  }
+  return { calledEnterPlan, calledExitPlan };
+}
+
+function isUserInterruptMessage(msg) {
+  const kind = msg?.source?.kind;
+  return kind === 'user' || kind === undefined;
+}
+
+function renderPolicyText(state, config) {
+  const plannerDesc = formatRole(config.planner);
+  const executorDesc = formatRole(config.executor);
+
+  if (state.phase === 'plan') {
+    return [
+      `Plan Mode is ON (planner: ${plannerDesc}).`,
+      `Editing tools are refused by plan_mode_gate while in Plan Mode.`,
+      `Investigate read-only until root cause, target files, key code snippets/contracts, verification commands, and "Re-plan if" stop lines are solid, then call \`${config.exitToolName}\` to hand execution to ${executorDesc} (default review_cadence=${config.reviewCadence}, 0 disables periodic review).`,
+    ].join(' ');
+  }
+
+  const cadenceInfo = state.reviewCadence > 0
+    ? `${state.execInvocations}/${state.reviewCadence} invocations`
+    : `${state.execInvocations} invocations (periodic review off)`;
+
+  const base = [
+    `Plan Mode is OFF (executor: ${executorDesc}, ${cadenceInfo}).`,
+    `Carry out the plan in order and verify as specified.`,
+    `Call \`${config.enterToolName}\` with a structured status report if a verification fails twice, assumptions break, work goes outside the plan, or \`[plan review due]\` is requested.`,
+  ];
+  if (state.reviewDue) {
+    base.push(
+      `[plan review due] Checkpoint is latched (${state.reviewDueReason ?? 'review_due'}): all tools except \`${config.enterToolName}\` are refused. Call \`${config.enterToolName}\` now.`,
+    );
+  }
+  return base.join(' ');
+}
+
+export class PlanExecuteController extends Service {
+  static inject = ['tools', 'systemPrompt', 'agents'];
+
+  constructor(ctx, rawConfig) {
+    super(ctx, 'planExecute');
+    this.config = resolveConfig(rawConfig);
+    this.writeToolSet = new Set(this.config.writeTools);
+    /** @type {Map<string, ReturnType<typeof createInitialState>>} */
+    this.states = new Map();
+    this.appendWarned = false;
+  }
+
+  getState(sessionId) {
+    let state = this.states.get(sessionId);
+    if (!state) {
+      state = createInitialState(this.config);
+      this.states.set(sessionId, state);
+    }
+    return state;
+  }
+
+  setState(session, nextState, persist = true) {
+    this.states.set(session.id, nextState);
+    if (persist && typeof session.append === 'function') {
+      try {
+        session.append(PLAN_EXECUTE_EVENT, toEventPayload(nextState));
+      } catch (err) {
+        if (!this.appendWarned) {
+          this.appendWarned = true;
+          this.ctx.logger?.warn?.(
+            'dsh-plugin-plan-execute: session.append(%s) unsupported; continuing with in-memory state: %s',
+            PLAN_EXECUTE_EVENT,
+            err?.message ?? err,
+          );
+        }
+      }
+    }
+  }
+
+  initAgent(agent) {
+    const session = agent.session;
+    const events = Array.isArray(session.events) ? session.events : null;
+    const hasHistory = Array.isArray(events) && events.some((e) => e?.type === PLAN_EXECUTE_EVENT);
+    const replayed = hasHistory
+      ? replayStateFromEvents(events, this.config)
+      : createInitialState(this.config);
+    this.states.set(session.id, replayed);
+
+    if (!hasHistory && this.config.initSessionWithPlanner) {
+      agent.model.select(roleToSelection(this.config.planner));
+    }
+    this.writeTrace(session.id, 'session_init', replayed, {
+      replayed: hasHistory,
+      target: formatRole(replayed.phase === 'execute' ? this.config.executor : this.config.planner),
+    });
+  }
+
+  writeTrace(sessionId, eventName, state, extra = {}) {
+    if (!this.config.tracePath) return;
+    appendTrace(this.config.tracePath, {
+      sessionId,
+      event: eventName,
+      phase: state.phase,
+      execInvocations: state.execInvocations,
+      reviewCadence: state.reviewCadence,
+      reviewDue: state.reviewDue,
+      reviewDueReason: state.reviewDueReason,
+      consecutiveFailures: state.consecutiveFailures,
+      switchCount: state.switchCount,
+      reason: state.lastReason,
+      ...extra,
+    });
+  }
+
+  registerGate() {
+    const self = this;
+    const guard = (execution) => {
+      const sessionId = execution?.agent?.session?.id;
+      if (!sessionId) return undefined;
+      const state = self.getState(sessionId);
+      const denial = evaluateToolGate(state, execution.name, self.config, self.writeToolSet);
+      if (denial) {
+        self.writeTrace(sessionId, 'plan_mode_gate_denied', state, {
+          toolName: execution.name,
+        });
+        return {
+          reason: denial,
+          info: {
+            name: 'PlanModeGateError',
+            code: state.phase === 'plan' ? 'PLAN_MODE_READ_ONLY' : 'PLAN_REVIEW_DUE',
+          },
+        };
+      }
+      return undefined;
+    };
+
+    if (typeof this.ctx.tools.guard === 'function') {
+      this.ctx.tools.guard(guard);
+    }
+  }
+
+  registerTools() {
+    const self = this;
+
+    // Static tool catalog: both tools stay registered across phases to maximize KV cache reuse.
+    this.ctx.tools.register(
+      defineTool({
+        name: this.config.exitToolName,
+        host: 'independent',
+        description:
+          'Leave PLAN mode and hand off this shared-trajectory session to the EXECUTOR model starting next step. Include target files, key code/contracts, verification commands, and "Re-plan if" stop conditions. Refused if already in execute mode.',
+        parameters: {
+          plan: {
+            type: 'string',
+            required: true,
+            description: 'Actionable execution plan (may include concrete code snippets, exact file paths, test commands, and Re-plan conditions).',
+          },
+          review_cadence: {
+            type: 'integer',
+            description: `Optional execution step cadence before forced review checkpoint (0 disables periodic review; default ${this.config.reviewCadence}, max ${this.config.maxAllowedReviewCadence}).`,
+          },
+        },
+        output: {
+          schema: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              phase: { type: 'string', required: true },
+              target: { type: 'string', required: true },
+              reviewCadence: { type: 'integer', required: true },
+              switchCount: { type: 'integer', required: true },
+            },
+          },
+          render: (args, value) => {
+            const cadenceText = value.reviewCadence > 0
+              ? `review_cadence=${value.reviewCadence}`
+              : 'periodic review disabled';
+            return [
+              {
+                type: 'text',
+                text: [
+                  `Plan mode is off: the next step runs on the execution model (${value.target}, ${cadenceText}).`,
+                  `Carry out the plan below in order, verify as specified, and call \`${self.config.enterToolName}\` if a verification fails twice, assumptions break, work goes outside the plan, or \`[plan review due]\` is requested.`,
+                  `<plan>\n${args.plan}\n</plan>`,
+                ].join('\n'),
+              },
+            ];
+          },
+        },
+        execute: async (args, exec) => {
+          const agent = exec.agent;
+          if (!agent) {
+            throw new ToolContextUnavailableError(`${self.config.exitToolName} requires a calling agent`);
+          }
+          const current = self.getState(agent.session.id);
+          let result;
+          try {
+            result = exitPlanMode(
+              current,
+              { plan: args?.plan, reviewCadence: args?.review_cadence },
+              self.config,
+            );
+          } catch (err) {
+            throw new ToolArgsError([err?.message ?? String(err)]);
+          }
+          if (!result.ok) {
+            throw new ToolArgsError([result.error]);
+          }
+          self.setState(agent.session, result.state);
+          agent.model.select(roleToSelection(result.targetRole));
+          self.writeTrace(agent.session.id, self.config.exitToolName, result.state, {
+            target: formatRole(result.targetRole),
+          });
+          return {
+            phase: result.state.phase,
+            target: formatRole(result.targetRole),
+            reviewCadence: result.state.reviewCadence,
+            switchCount: result.state.switchCount,
+          };
+        },
+      }),
+    );
+
+    this.ctx.tools.register(
+      defineTool({
+        name: this.config.enterToolName,
+        host: 'independent',
+        description:
+          'Return control from EXECUTE mode back to the PLANNER model starting next step. Provide a factual status report: completed steps, verification outputs, repeated failures, unplanned work, remaining steps, and decisions needed.',
+        parameters: {
+          reason: {
+            type: 'string',
+            required: true,
+            description: 'Structured status report for the planner model.',
+          },
+        },
+        output: {
+          schema: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              phase: { type: 'string', required: true },
+              target: { type: 'string', required: true },
+              switchCount: { type: 'integer', required: true },
+            },
+          },
+          render: (args, value) => [
+            {
+              type: 'text',
+              text: [
+                `[plan review] Plan mode is on: the next step runs on the planning model (${value.target}).`,
+                `Editing tools are refused until \`${self.config.exitToolName}\` is called. Status report from execution model:`,
+                `<report>\n${args.reason}\n</report>`,
+              ].join('\n'),
+            },
+          ],
+        },
+        execute: async (args, exec) => {
+          const agent = exec.agent;
+          if (!agent) {
+            throw new ToolContextUnavailableError(`${self.config.enterToolName} requires a calling agent`);
+          }
+          const current = self.getState(agent.session.id);
+          const result = enterPlanMode(current, { reason: args?.reason }, self.config);
+          if (!result.ok) {
+            throw new ToolArgsError([result.error]);
+          }
+          self.setState(agent.session, result.state);
+          agent.model.select(roleToSelection(result.targetRole));
+          self.writeTrace(agent.session.id, self.config.enterToolName, result.state, {
+            target: formatRole(result.targetRole),
+          });
+          return {
+            phase: result.state.phase,
+            target: formatRole(result.targetRole),
+            switchCount: result.state.switchCount,
+          };
+        },
+      }),
+    );
+  }
+
+  async [Service.init]() {
+    const ctx = this.ctx;
+
+    if (this.config.injectGuidance) {
+      const order = typeof ctx.systemPrompt.getSectionOrder === 'function'
+        ? ctx.systemPrompt.getSectionOrder('PLAN_POLICY') + 2
+        : 202;
+      ctx.systemPrompt.section({
+        name: 'plan-execute:policy',
+        retirement: 'Plan-Execute orchestration is no longer active.',
+        order,
+        text: (context) => {
+          if (!context?.agent) return '';
+          return renderPolicyText(this.getState(context.agent.session.id), this.config);
+        },
+      });
+    }
+
+    this.registerTools();
+    this.registerGate();
+
+    ctx.on('agent/created', ({ agent }) => {
+      this.initAgent(agent);
+    });
+
+    ctx.on('agent/disposed', ({ agent }) => {
+      this.states.delete(agent.session.id);
+    });
+
+    // Latch reviewDue on user interjection during execute phase; flush any pending notice into pre-step.
+    ctx.on('agent/pre-step', async ({ agent, messages, signal }, next) => {
+      const decision = await next();
+      if (decision.kind === 'reject' || signal?.aborted) return decision;
+
+      let current = this.getState(agent.session.id);
+      if (
+        this.config.reviewOnUserMessage &&
+        current.phase === 'execute' &&
+        !current.reviewDue &&
+        Array.isArray(messages) &&
+        messages.some(isUserInterruptMessage)
+      ) {
+        const notice =
+          `[plan review due] New user input arrived during execute phase. ` +
+          `All tools except \`${this.config.enterToolName}\` are now refused. ` +
+          `Call \`${this.config.enterToolName}\` with current progress so the planner can evaluate the updated request.`;
+        const latched = latchReviewDue(current, 'user_message', notice);
+        current = latched.state;
+        this.setState(agent.session, current);
+        this.writeTrace(agent.session.id, 'review_due_latched', current, {
+          trigger: 'user_message',
+        });
+      }
+
+      const { notice, state: nextState } = consumePendingNotice(current);
+      if (!notice) return decision;
+      this.states.set(agent.session.id, nextState);
+      return {
+        ...decision,
+        messages: [...decision.messages, makeNoticeMessage(notice)],
+      };
+    });
+
+    // Track final tool outcomes for consecutive-failure handback (default: 2).
+    ctx.on('tools/result', (exec, result) => {
+      const sessionId = exec?.agent?.session?.id;
+      if (!sessionId) return;
+      const current = this.getState(sessionId);
+      const isError = Boolean(result?.isError || result?.error || result?.ok === false || result?.kind === 'error');
+      const errCode = result?.error?.code ?? result?.info?.code;
+      const isGateDenial = errCode === 'PLAN_MODE_READ_ONLY' || errCode === 'PLAN_REVIEW_DUE';
+      const outcome = onToolOutcome(
+        current,
+        { toolName: exec.name, isError, isGateDenial },
+        this.config,
+      );
+      if (outcome.state !== current) {
+        this.setState(exec.agent.session, outcome.state, outcome.latched);
+        if (outcome.latched) {
+          this.writeTrace(sessionId, 'review_due_latched', outcome.state, {
+            trigger: 'consecutive_failures',
+            toolName: exec.name,
+          });
+        }
+      }
+    });
+
+    // Track execution invocations, cadence checkpoint latching, and PlanHandback safety net.
+    ctx.on('session/event', (session, event) => {
+      if (!event || event.type !== 'assistant/message') return;
+      const current = this.getState(session.id);
+      const usage = extractUsage(event);
+      const sourceModel = event?.message?.source?.model ?? null;
+      const sourceProvider = event?.message?.source?.provider ?? null;
+      const calls = inspectHandoffCalls(event, this.config);
+
+      const stepOutcome = onAssistantStepCompleted(current, calls, this.config);
+      if (stepOutcome.action === 'plan_handback') {
+        const agent = ctx.agents?.get?.(session.id);
+        this.setState(session, stepOutcome.state);
+        if (agent) {
+          agent.model.select(roleToSelection(stepOutcome.targetRole));
+        }
+        this.writeTrace(session.id, 'plan_handback', stepOutcome.state, {
+          sourceProvider,
+          sourceModel,
+          target: formatRole(stepOutcome.targetRole),
+          usage,
+        });
+      } else if (stepOutcome.action === 'latch_review_due') {
+        this.setState(session, stepOutcome.state);
+        this.writeTrace(session.id, 'review_due_latched', stepOutcome.state, {
+          trigger: 'cadence_cap',
+          sourceProvider,
+          sourceModel,
+          usage,
+        });
+      } else {
+        this.states.set(session.id, stepOutcome.state);
+        this.writeTrace(session.id, 'step_completed', stepOutcome.state, {
+          sourceProvider,
+          sourceModel,
+          calledEnterPlan: calls.calledEnterPlan,
+          calledExitPlan: calls.calledExitPlan,
+          usage,
+        });
+      }
+    });
+  }
+}
+
+export default PlanExecuteController;

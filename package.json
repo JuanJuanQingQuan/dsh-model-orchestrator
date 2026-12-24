@@ -1,0 +1,38 @@
+{
+  "name": "dsh-plugin-plan-execute",
+  "version": "0.1.0",
+  "description": "General-purpose shared-trajectory Plan-Execute model orchestration plugin for DeepSeek Harness (dsh)",
+  "type": "module",
+  "main": "./src/index.js",
+  "types": "./types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./types/index.d.ts",
+      "default": "./src/index.js"
+    },
+    "./config": "./src/config.js",
+    "./state": "./src/state.js",
+    "./trace": "./src/trace.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src/**/*.js",
+    "types/**/*.d.ts",
+    "examples/**/*.yml",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "check": "node --check src/config.js && node --check src/state.js && node --check src/trace.js && node --check src/index.js"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "~4.2.1",
+    "@deepseek-ai/dsh-agent": "0.3.x",
+    "@deepseek-ai/dsh-llm": "0.3.x",
+    "@deepseek-ai/dsh-tools": "0.3.x"
+  },
+  "license": "MIT"
+}

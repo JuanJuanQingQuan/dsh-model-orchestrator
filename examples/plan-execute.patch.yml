@@ -1,0 +1,30 @@
+# Shared-trajectory Plan-Execute plugin configuration example for DeepSeek Harness (dsh).
+# Replace provider, model, and reasoningEffort with any models configured in your DSH profile.
+#
+# Disable the built-in `plan-mode` plugin to avoid colliding on the `exit_plan_mode` tool name.
+# Install first via:
+#   dsh plugin --profile web add /absolute/path/to/dsh-plugin-plan-execute
+# or replace `name` below with the plugin path/package name.
+
+- id: plan-mode
+  disabled: true
+
+- insert:
+    - id: plan-execute
+      name: dsh-plugin-plan-execute
+      config:
+        planner:
+          provider: <your-planner-provider>
+          model: <your-planner-model>
+          reasoningEffort: high
+        executor:
+          provider: <your-executor-provider>
+          model: <your-executor-model>
+          reasoningEffort: medium
+        reviewCadence: 15                  # Default 15-step review checkpoint; set 0 to disable periodic review
+        maxAllowedReviewCadence: 50
+        failureHandbackThreshold: 2        # Latch reviewDue after 2 consecutive tool failures; 0 disables
+        reviewOnUserMessage: true          # Latch reviewDue if user sends new input during execute phase
+        initSessionWithPlanner: true
+        injectGuidance: true
+        tracePath: ~/.dsh/plan-execute-trace.jsonl
