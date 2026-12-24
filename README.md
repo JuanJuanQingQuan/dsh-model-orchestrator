@@ -10,6 +10,48 @@ In long-horizon tasks, intelligence demand is uneven: only ~10–20% of steps re
 
 Read the full architecture and design guide: [docs/DESIGN.md](docs/DESIGN.md) | [docs/DESIGN.zh-CN.md](docs/DESIGN.zh-CN.md).
 
+## Architecture
+
+```mermaid
+stateDiagram-v2
+    [*] --> LEAD : New session (initSessionWithPlanner)
+    LEAD --> EXECUTE : delegate_execution(brief, executor?, review_cadence?)
+    EXECUTE --> LEAD : return_to_lead(report) / PlanHandback
+    LEAD --> REVIEW : request_review(scope, summary?)
+    EXECUTE --> REVIEW : request_review(scope, summary?)
+    REVIEW --> LEAD : return_to_lead(report) / PlanHandback
+    REVIEW --> EXECUTE : delegate_execution(brief, executor?)
+    state EXECUTE {
+        [*] --> Running
+        Running --> ReviewDue : cadence cap / 2x tool errors / user input
+        ReviewDue --> [*] : return_to_lead required (else forced PlanHandback)
+    }
+```
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant H as DSH Host + Orchestrator
+    participant L as LEAD (Strong Model)
+    participant E as EXECUTOR (Fast/Cheap Model)
+    participant Log as Append-Only Session Log
+
+    Note over H,Log: Static systemPrompt section (prefix KV cache safe)
+    U->>H: Normal task prompt (no mode hints)
+    H->>L: Step 1..k (writes gated if blockWriteInLead=true)
+    L->>Log: Read files, design contracts, core snippets
+    L->>H: delegate_execution(brief, executor?)
+    H->>H: agent.model.select(executor)
+    H->>E: Same full history + brief tool result
+    E->>Log: Edits, builds, tests (zero summary loss)
+    alt Checkpoint latched (reviewCadence / 2x failures / user msg)
+        H->>E: Refuse all tools except return_to_lead
+        E->>H: return_to_lead(report) (or forced PlanHandback)
+    end
+    H->>H: agent.model.select(planner)
+    H->>L: Review actual diffs & conclude
+```
+
 ## Highlights
 
 - **Same-trajectory model switching (vendor-agnostic)**: Works with any provider and model configured in DSH. Both models share one append-only session history with a static tool catalog, avoiding isolated-subagent summary loss and preserving prefix KV caches.

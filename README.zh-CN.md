@@ -10,6 +10,48 @@
 
 完整背景、原理、缓存分析与评测方法见设计方案：[docs/DESIGN.zh-CN.md](docs/DESIGN.zh-CN.md) | [docs/DESIGN.md](docs/DESIGN.md)。
 
+## 原理与状态机
+
+```mermaid
+stateDiagram-v2
+    [*] --> LEAD : 新会话默认绑定 planner
+    LEAD --> EXECUTE : delegate_execution(brief, executor?, review_cadence?)
+    EXECUTE --> LEAD : return_to_lead(report) / PlanHandback
+    LEAD --> REVIEW : request_review(scope, summary?)
+    EXECUTE --> REVIEW : request_review(scope, summary?)
+    REVIEW --> LEAD : return_to_lead(report) / PlanHandback
+    REVIEW --> EXECUTE : delegate_execution(brief, executor?)
+    state EXECUTE {
+        [*] --> Running
+        Running --> ReviewDue : 步数上限 / 连续报错 / 用户插话
+        ReviewDue --> [*] : 仅放行 return_to_lead (否则 PlanHandback 强切回)
+    }
+```
+
+```mermaid
+sequenceDiagram
+    participant U as 用户
+    participant H as DSH 宿主 + Orchestrator
+    participant L as LEAD (强模型)
+    participant E as EXECUTOR (高速廉价模型)
+    participant Log as 只追加会话历史
+
+    Note over H,Log: 静态 systemPrompt 策略 (保活前缀 KV Cache)
+    U->>H: 正常提业务需求 (无需提示模式名)
+    H->>L: 探索与决策 (blockWriteInLead=true 时拦截写工具)
+    L->>Log: 读源码、定契约、给出核心代码片段
+    L->>H: delegate_execution(brief, executor?)
+    H->>H: agent.model.select(executor)
+    H->>E: 直接继承同一条历史 + brief 工具结果
+    E->>Log: 改码、构建、跑测试 (零摘要折损)
+    alt 触发复查门控 (reviewCadence / 连续报错 / 用户插话)
+        H->>E: 锁死除 return_to_lead 外的全部工具
+        E->>H: return_to_lead(report) (无视则 PlanHandback 强切回)
+    end
+    H->>H: agent.model.select(planner)
+    H->>L: 核查实际 Diff 与测试结果后收口
+```
+
 ## 核心能力
 
 - **同轨迹无损接力，不挑厂商**：支持 DSH 里配置的任意模型组合。所有角色共用同一条会话历史与静态工具表，既避开了独立子窗口的摘要丢细节问题，又能保住各自的前缀 KV Cache。
