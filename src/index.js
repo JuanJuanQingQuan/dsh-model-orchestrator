@@ -126,66 +126,35 @@ function describeExecutors(config) {
     .join('; ');
 }
 
-function renderPolicyText(state, config) {
+/**
+ * Render a strictly STATIC system-prompt section (independent of phase, step count, and reviewDue)
+ * so prefix KV caches are never invalidated during `LEAD <-> EXECUTE <-> REVIEW` switches or per-step execution.
+ * All dynamic state transitions and checkpoint notices flow exclusively through append-only tool results
+ * and `agent/pre-step` trailing notice messages.
+ */
+export function renderPolicyText(config) {
   const plannerDesc = formatRole(config.planner);
+  const execDesc = describeExecutors(config);
+  const execHint = Object.keys(config.executors).length > 1
+    ? ` (optional \`executor\` from [${Object.keys(config.executors).join(', ')}], default "${config.defaultExecutor}")`
+    : '';
+  const writeRule = config.blockWriteInLead !== false
+    ? `Direct file-write tools are gated in LEAD phase — include core code snippets/pseudocode directly in \`${config.exitToolName}\`.`
+    : 'Prefer delegating repetitive edits when handing off is cheaper than doing them inline.';
 
-  if (state.phase === 'plan') {
-    const execDesc = describeExecutors(config);
-    const execHint = Object.keys(config.executors).length > 1
-      ? ` (pass \`executor\` from [${Object.keys(config.executors).join(', ')}], default "${config.defaultExecutor}")`
-      : '';
-    const writeRule = config.blockWriteInLead !== false
-      ? `Direct file-write tools are gated in LEAD phase — write core code snippets/pseudocode directly inside \`${config.exitToolName}\` instead of applying edits yourself.`
-      : 'Use direct edits sparingly when a tiny change is cheaper than handing off.';
-    const lines = [
-      `LEAD phase active (${plannerDesc}).`,
-      `Split steps by intelligence demand, NOT "plan vs code" and NOT just IO volume: keep steps requiring high-intelligence decisions here (root-cause analysis, trade-offs, contracts, core code snippets/pseudocode, review/correction); once the path is clear, offload routine execution steps that no longer require frontier reasoning (e.g., applying edits, running builds/tests, broad reads, log checks) to [${execDesc}].`,
-      writeRule,
-      `Call \`${config.exitToolName}\`${execHint} with your brief (including concrete code snippets/pseudocode) once ready (default review_cadence=${config.reviewCadence}).`,
-    ];
-    if (config.reviewer) {
-      lines.push(
-        `For focused independent read-only review (contracts, compatibility, logic, concurrency, security), call \`${config.reviewToolName}\` (${formatRole(config.reviewer)}).`,
-      );
-    }
-    return lines.join(' ');
-  }
-
-  if (state.phase === 'review') {
-    const reviewerDesc = config.reviewer ? formatRole(config.reviewer) : plannerDesc;
-    const stepInfo = config.maxReviewSteps > 0
-      ? `${state.reviewInvocations}/${config.maxReviewSteps} invocations`
-      : `${state.reviewInvocations} invocations`;
-    const base = [
-      `REVIEW phase active (reviewer: ${reviewerDesc}, ${stepInfo}, read-only).`,
-      'Editing tools are gated. Inspect only targeted files/diffs and run read-only verification; report only evidence-backed P0–P2 defects with exact file:line.',
-      `Call \`${config.enterToolName}\` with your findings to return control to the lead model.`,
-    ];
-    if (state.reviewDue) {
-      base.push(
-        `[plan review due] Checkpoint is latched (${state.reviewDueReason ?? 'review_due'}): all tools except \`${config.enterToolName}\` are refused. Call \`${config.enterToolName}\` now.`,
-      );
-    }
-    return base.join(' ');
-  }
-
-  const activeName = state.activeExecutor ?? config.defaultExecutor;
-  const activeRole = config.executors[activeName] ?? config.executor;
-  const cadenceInfo = state.reviewCadence > 0
-    ? `${state.execInvocations}/${state.reviewCadence} invocations`
-    : `${state.execInvocations} invocations (periodic review off)`;
-
-  const base = [
-    `EXECUTE phase active (executor "${activeName}": ${formatRole(activeRole)}, ${cadenceInfo}).`,
-    `Carry out the routine execution steps defined in the brief and verify as specified.`,
-    `Call \`${config.enterToolName}\` with a concise status report if a verification fails twice, assumptions break, work needs high-intelligence decisions beyond the brief, or \`[plan review due]\` is requested.`,
+  const lines = [
+    `Shared-trajectory model orchestration is active (LEAD: ${plannerDesc}; EXECUTORS: [${execDesc}]).`,
+    `Split steps by intelligence demand, NOT "plan vs code" and NOT IO volume alone: keep exploratory research, requirement clarification, trade-offs, contracts, core code snippets/pseudocode, and review/correction on LEAD; offload routine execution steps that follow established direction (e.g., directed reads/searches, batch edits, builds/tests, log checks) to EXECUTOR via \`${config.exitToolName}\`${execHint} (default review_cadence=${config.reviewCadence}).`,
+    writeRule,
+    `In EXECUTE phase, carry out the delegated brief and verify as specified; call \`${config.enterToolName}\` with a concise status report when done, blocked, a verification fails twice, assumptions break, high-intelligence decisions are needed, or \`[plan review due]\` appears.`,
   ];
-  if (state.reviewDue) {
-    base.push(
-      `[plan review due] Checkpoint is latched (${state.reviewDueReason ?? 'review_due'}): all tools except \`${config.enterToolName}\` are refused. Call \`${config.enterToolName}\` now.`,
+
+  if (config.reviewer) {
+    lines.push(
+      `For focused independent read-only review (contracts, compatibility, logic, concurrency, security), call \`${config.reviewToolName}\` (${formatRole(config.reviewer)}, maxReviewSteps=${config.maxReviewSteps}); report evidence-backed P0–P2 defects with exact file:line and return via \`${config.enterToolName}\`.`,
     );
   }
-  return base.join(' ');
+  return lines.join(' ');
 }
 
 /**
@@ -707,7 +676,7 @@ export class ModelOrchestratorController extends Service {
         order,
         text: (context) => {
           if (!context?.agent) return '';
-          return renderPolicyText(this.getState(context.agent.session.id), this.config);
+          return renderPolicyText(this.config);
         },
       });
     }
