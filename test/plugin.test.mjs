@@ -4,7 +4,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { resolveConfig, roleToSelection, formatRole } from '../src/config.js';
+import { resolveConfig, applyConfigOverrides, roleToSelection, formatRole } from '../src/config.js';
+import {
+  parseRoleSpec,
+  handleSlashCommand,
+  loadOverridesFile,
+  saveOverridesFile,
+  removeOverridesFile,
+} from '../src/commands.js';
 import {
   PLAN_EXECUTE_EVENT,
   createInitialState,
@@ -258,6 +265,136 @@ test('extractUsage captures cached_tokens and reasoning_tokens; appendTrace writ
     const parsed = JSON.parse(fs.readFileSync(traceFile, 'utf8').trim());
     assert.equal(parsed.event, 'exit_plan_mode');
     assert.equal(parsed.usage.cacheReadTokens, 50791);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('runtime /pe slash command hot-swaps models, validates catalog, persists overrides, and resets', async () => {
+  assert.deepEqual(parseRoleSpec('prov/org/model-v2', 'high'), {
+    provider: 'prov',
+    model: 'org/model-v2',
+    reasoningEffort: 'high',
+  });
+  assert.throws(() => parseRoleSpec('no-slash'), /Expected <provider>\/<model>/);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-pe-ovr-'));
+  const ovrFile = path.join(tmpDir, 'overrides.json');
+
+  try {
+    const selected = [];
+    const agent = {
+      session: { id: 's-cmd', events: [], append() {} },
+      model: { select(s) { selected.push(s); } },
+    };
+
+    const baseConfig = resolveConfig({
+      planner: { provider: 'p1', model: 'm-plan', reasoningEffort: 'high' },
+      executors: {
+        fast: { provider: 'p1', model: 'm-fast', description: 'fast tier' },
+      },
+      defaultExecutor: 'fast',
+      overridesPath: ovrFile,
+    });
+
+    // Minimal controller harness matching PlanExecuteController's command surface
+    const controller = {
+      baseConfig,
+      config: baseConfig,
+      overrides: {},
+      overridesFilePath: ovrFile,
+      states: new Map([['s-cmd', createInitialState(baseConfig)]]),
+      ctx: {
+        llm: {
+          listProviders: () => [{ id: 'p1' }, { id: 'p2' }],
+          listModels: async (pid) => (pid === 'p1' ? [{ id: 'm-plan' }, { id: 'm-fast' }, { id: 'm-pro' }] : [{ id: 'm-alt', name: 'Alt Model' }]),
+          isModelInCatalog: async (pid, mid) => (pid === 'p1' ? ['m-plan', 'm-fast', 'm-pro'].includes(mid) : mid === 'm-alt'),
+        },
+      },
+      getState(id) { return this.states.get(id); },
+      setState(sess, st) { this.states.set(sess.id, st); },
+      roleForState(st) {
+        if (st.phase === 'execute') return this.config.executors[st.activeExecutor ?? this.config.defaultExecutor];
+        if (st.phase === 'review' && this.config.reviewer) return this.config.reviewer;
+        return this.config.planner;
+      },
+      async updateRoles(patch, { agent: ag } = {}) {
+        const merged = {
+          ...this.overrides,
+          ...patch,
+          ...(patch.executors ? { executors: { ...(this.overrides.executors ?? {}), ...patch.executors } } : {}),
+        };
+        this.config = applyConfigOverrides(this.baseConfig, merged);
+        this.overrides = merged;
+        saveOverridesFile(this.overridesFilePath, this.overrides);
+        if (ag) ag.model.select(roleToSelection(this.roleForState(this.getState(ag.session.id))));
+      },
+      async resetRoles({ agent: ag } = {}) {
+        this.overrides = {};
+        this.config = this.baseConfig;
+        removeOverridesFile(this.overridesFilePath);
+        if (ag) {
+          const st = this.getState(ag.session.id);
+          const safe = st.activeExecutor && !Object.hasOwn(this.config.executors, st.activeExecutor)
+            ? { ...st, activeExecutor: st.phase === 'execute' ? this.config.defaultExecutor : null }
+            : st;
+          this.setState(ag.session, safe);
+          ag.model.select(roleToSelection(this.roleForState(safe)));
+        }
+      },
+      switchSessionPhase(ag, phase, execName) {
+        const cur = this.getState(ag.session.id);
+        const next = { ...cur, phase, activeExecutor: phase === 'execute' ? (execName ?? this.config.defaultExecutor) : null };
+        this.setState(ag.session, next);
+        const role = this.roleForState(next);
+        ag.model.select(roleToSelection(role));
+        return role;
+      },
+    };
+
+    const stRes = await handleSlashCommand(controller, { agent, rawInput: 'status' });
+    assert.equal(stRes.kind, 'success');
+    assert.match(stRes.text, /p1\/m-plan/);
+
+    const modRes = await handleSlashCommand(controller, { agent, rawInput: 'models' });
+    assert.equal(modRes.kind, 'success');
+    assert.match(modRes.text, /p2\/m-alt \(Alt Model\)/);
+
+    // Reject unknown model in catalog
+    const badModel = await handleSlashCommand(controller, { agent, rawInput: 'planner p1/not-a-model' });
+    assert.equal(badModel.kind, 'error');
+    assert.match(badModel.text, /not in provider "p1" catalog/);
+
+    // Hot-swap planner + immediately updates live agent in plan phase + persists JSON
+    const okPlan = await handleSlashCommand(controller, { agent, rawInput: 'planner p1/m-pro medium' });
+    assert.equal(okPlan.kind, 'success');
+    assert.equal(selected.at(-1).model, 'm-pro');
+    assert.equal(selected.at(-1).reasoningEffort, 'medium');
+    assert.equal(loadOverridesFile(ovrFile).planner.model, 'm-pro');
+
+    // Add a new named executor tier and set as default
+    const addExec = await handleSlashCommand(controller, { agent, rawInput: 'executor heavy p2/m-alt high' });
+    assert.equal(addExec.kind, 'success');
+    const setDef = await handleSlashCommand(controller, { agent, rawInput: 'default heavy' });
+    assert.equal(setDef.kind, 'success');
+    assert.equal(controller.config.defaultExecutor, 'heavy');
+
+    // Enable and disable reviewer
+    assert.equal((await handleSlashCommand(controller, { agent, rawInput: 'reviewer p1/m-pro medium' })).kind, 'success');
+    assert.equal(controller.config.reviewer.model, 'm-pro');
+    assert.equal((await handleSlashCommand(controller, { agent, rawInput: 'reviewer off' })).kind, 'success');
+    assert.equal(controller.config.reviewer, null);
+
+    // Update cadence and manually switch phase
+    assert.equal((await handleSlashCommand(controller, { agent, rawInput: 'cadence 20' })).kind, 'success');
+    assert.equal(controller.config.reviewCadence, 20);
+    assert.equal((await handleSlashCommand(controller, { agent, rawInput: 'phase execute' })).kind, 'success');
+    assert.equal(selected.at(-1).model, 'm-alt');
+
+    // Reset restores initial config and deletes overrides file
+    assert.equal((await handleSlashCommand(controller, { agent, rawInput: 'reset' })).kind, 'success');
+    assert.equal(controller.config.planner.model, 'm-plan');
+    assert.equal(fs.existsSync(ovrFile), false);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

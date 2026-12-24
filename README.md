@@ -14,6 +14,7 @@ Read the full architecture and design guide: [docs/DESIGN.md](docs/DESIGN.md) | 
 - **Zero-prompt automatic handoffs**: Users write normal task prompts. Sessions start in read-only `plan` mode; mutating tools are blocked by `ctx.tools.guard()`, guiding the Planner to investigate first and hand off a concrete `<plan>` via `exit_plan_mode`.
 - **Hard supervision checkpoints (`reviewDue` + `PlanHandback`)**: Execution automatically latches a review checkpoint when hitting `reviewCadence` (default `15` steps), `failureHandbackThreshold` (default `2` consecutive tool errors), or new user input. Once latched, all tools except `enter_plan_mode` are refused; if the model replies with plain text instead, `PlanHandback` forcibly returns control to the Planner.
 - **Named multi-executor tiers & optional reviewer**: Configure a single `executor` or a map of named `executors` (e.g., `fast`, `standard`), plus an optional read-only `reviewer` (`request_review`).
+- **Hot-swap models without restarting (`/pe` slash command)**: Inspect or switch `planner`, `executors`, `reviewer`, `reviewCadence`, or active session phase directly from the DSH Web/TUI chat input box with zero LLM token cost, persisted automatically to `$DSH_HOME/plan-execute-overrides.json`.
 - **Durable replay & JSONL cost ledger**: Persists compact `plan-execute/state` events across session resume and optionally logs per-step token and cache-read metrics to `tracePath`.
 
 ## Quick Start
@@ -68,6 +69,24 @@ dsh --profile web --dump-config
 dsh web
 ```
 
+## Runtime Model Switching (`/pe` Slash Command)
+
+Inside the DSH Web UI or TUI composer, type `/pe` to inspect or hot-swap roles immediately (runs on the host with zero LLM token usage, validates against mounted catalogs, and persists to `$DSH_HOME/plan-execute-overrides.json`):
+
+```text
+/pe status                                        Show current session phase, step count, and bound models
+/pe models                                        List all available <provider>/<model> routes in DSH
+/pe planner <provider>/<model> [effort]           Switch planner model (e.g. /pe planner my-prov/strong-v2 high)
+/pe executor [name] <provider>/<model> [effort]   Update default executor or add/update named tier [name]
+/pe default <name>                                Change the default executor tier
+/pe reviewer <provider>/<model> [effort] | off    Enable, switch, or disable the read-only reviewer role
+/pe cadence <n>                                   Set reviewCadence step cap (0 disables periodic review)
+/pe phase <plan|execute> [executor]               Manually flip the current session phase
+/pe reset                                         Clear persisted overrides and restore initial YAML config
+```
+
+Other DSH plugins can also call `ctx.planExecute.updateRoles(patch, { agent })` and `ctx.planExecute.resetRoles({ agent })` programmatically.
+
 ## Configuration Reference
 
 | Field | Required | Default | Description |
@@ -86,6 +105,8 @@ dsh web
 | `exitToolName` | No | `exit_plan_mode` | Tool name for switching to an executor |
 | `enterToolName` | No | `enter_plan_mode` | Tool name for returning to `planner` |
 | `reviewToolName` | No | `request_review` | Tool name for switching to `reviewer` |
+| `commandName` | No | `'pe'` | Slash command name registered in Web/TUI (`false` disables) |
+| `overridesPath` | No | `$DSH_HOME/plan-execute-overrides.json` | File persisting `/pe` runtime changes (`false` disables) |
 | `initSessionWithPlanner` | No | `true` | Select `planner` automatically on fresh sessions |
 | `injectGuidance` | No | `true` | Register dynamic `plan-execute:policy` system-prompt section |
 | `tracePath` | No | `null` | Optional JSONL trace output path (supports `~/`) |

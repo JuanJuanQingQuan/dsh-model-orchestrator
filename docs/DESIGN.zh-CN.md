@@ -148,6 +148,19 @@ dsh web
 dsh headless --permission-mode workspace-write --approval-policy never "修复失败的单元测试"
 ```
 
+### 运行时用 `/pe` 命令热换模型
+
+日常调优不想每次改 YAML 重启时，直接在 DSH Web 或 TUI 聊天框敲 `/pe` 斜杠命令即可实时改绑模型。命令由宿主直接执行，不消耗大模型 Token，会校验 `ctx.llm` 模型目录并原子写入 `$DSH_HOME/plan-execute-overrides.json`，下次重启继续生效：
+
+- `/pe status`：查看当前会话所处阶段、已跑步数与各角色当前绑定的模型；
+- `/pe models`：列出当前 DSH 已挂载的全部 `<provider>/<model>` 路由；
+- `/pe planner <provider>/<model> [effort]`：热切换规划模型（当前若处于 `plan` 阶段立即生效）；
+- `/pe executor [档位名] <provider>/<model> [effort]` 与 `/pe default <档位名>`：修改默认执行模型，或新增、切换命名执行档位；
+- `/pe reviewer <provider>/<model> [effort] | off`：随时开启、更换或关闭只读审查角色；
+- `/pe cadence <步数>` / `/pe phase <plan|execute>` / `/pe reset`：调整周期复查步数、手动翻转当前会话阶段，或清空持久化覆盖项恢复 YAML 初始配置。
+
+其他插件也可通过 `await ctx.planExecute.updateRoles(patch, { agent })` 编程修改角色绑定。
+
 ### 跨协议兼容留意项
 
 - **Anthropic 与 OpenAI 标准协议**：MiniMax、DeepSeek、Claude、OpenAI 等标准接口直连即用。

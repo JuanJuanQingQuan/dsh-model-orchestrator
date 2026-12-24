@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 /**
- * Append one structured JSONL line to tracePath. Never throws into the agent loop.
+ * Append one structured JSONL line to `tracePath`.
+ * Failures are swallowed intentionally because observability must never break an active turn.
  */
 export function appendTrace(tracePath, record) {
   if (!tracePath) return;
@@ -16,7 +17,8 @@ export function appendTrace(tracePath, record) {
 }
 
 /**
- * Normalize usage fields across provider/DSH event shapes.
+ * Normalize token-usage fields across DSH camelCase, Anthropic snake_case,
+ * and OpenAI Chat Completions nested `*_details` payload shapes.
  */
 export function extractUsage(event) {
   const u = event?.usage ?? event?.message?.usage ?? event?.data?.usage;

@@ -146,6 +146,19 @@ For headless batch runs or CI evaluations:
 dsh headless --permission-mode workspace-write --approval-policy never "Fix the failing unit tests"
 ```
 
+### 4. Hot-Swapping Models at Runtime (`/pe` Command & API)
+
+To change bound models without editing YAML or restarting `dsh web`, use the built-in `/pe` slash command in the Web/TUI composer (validated against `ctx.llm` catalogs and atomically persisted to `$DSH_HOME/plan-execute-overrides.json`):
+
+- `/pe status` — inspect current session phase, step count, and bound models
+- `/pe models` — list every registered `<provider>/<model>` route
+- `/pe planner <provider>/<model> [effort]` — switch Planner immediately
+- `/pe executor [tier] <provider>/<model> [effort]` & `/pe default <tier>` — add or switch Executor tiers
+- `/pe reviewer <provider>/<model> [effort] | off` — enable, switch, or disable the Reviewer
+- `/pe cadence <n>` / `/pe phase <plan|execute>` / `/pe reset` — tune cadence, flip phase manually, or restore YAML defaults
+
+Other plugins can also mutate roles via `await ctx.planExecute.updateRoles(patch, { agent })`.
+
 ### Protocol Compatibility Notes
 
 - **Anthropic & OpenAI protocols**: Native `anthropic-messages`, `openai-completions`, and `openai-responses` routes work directly without shims.

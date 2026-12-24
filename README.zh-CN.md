@@ -68,6 +68,24 @@ dsh --profile web --dump-config
 dsh web
 ```
 
+## 运行时用 `/pe` 命令热换模型
+
+在 DSH Web 或 TUI 聊天框里直接输入 `/pe`，无需改 YAML 或重启即可实时查看、切换各角色绑定（由宿主直接执行，零 Token 开销，会自动校验 `ctx.llm` 模型目录并原子写入 `$DSH_HOME/plan-execute-overrides.json`）：
+
+```text
+/pe status                                        查看当前会话阶段、步数与绑定模型
+/pe models                                        列出当前 DSH 已挂载的全部 <provider>/<model>
+/pe planner <provider>/<model> [effort]           热切换规划模型
+/pe executor [档位名] <provider>/<model> [effort] 修改默认执行模型或新增、更新命名档位
+/pe default <档位名>                              切换默认执行档位
+/pe reviewer <provider>/<model> [effort] | off    开启、更换或关闭只读审查角色
+/pe cadence <n>                                   调整周期复查步数上限（0 关闭周期复查）
+/pe phase <plan|execute> [档位名]                 手动翻转当前会话阶段
+/pe reset                                         清空持久化覆盖项并恢复 YAML 初始配置
+```
+
+其他 DSH 插件也可以直接调用 `ctx.planExecute.updateRoles(patch, { agent })` 与 `ctx.planExecute.resetRoles({ agent })`。
+
 ## 配置项说明
 
 | 字段 | 必填 | 默认值 | 说明 |
@@ -86,6 +104,8 @@ dsh web
 | `exitToolName` | 否 | `exit_plan_mode` | 切换到执行模型的工具名 |
 | `enterToolName` | 否 | `enter_plan_mode` | 交回 `planner` 的工具名 |
 | `reviewToolName` | 否 | `request_review` | 切换到 `reviewer` 的工具名 |
+| `commandName` | 否 | `'pe'` | Web/TUI 注册的斜杠命令名（设为 `false` 可关闭） |
+| `overridesPath` | 否 | `$DSH_HOME/plan-execute-overrides.json` | `/pe` 运行时覆盖项的持久化文件路径（设为 `false` 可关闭） |
 | `initSessionWithPlanner` | 否 | `true` | 新会话创建时自动选中 `planner` |
 | `injectGuidance` | 否 | `true` | 自动注入 `plan-execute:policy` 系统提示段落 |
 | `tracePath` | 否 | `null` | JSONL 观测日志路径（支持 `~/`） |

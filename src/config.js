@@ -1,6 +1,11 @@
 import os from 'node:os';
 import path from 'node:path';
 
+/**
+ * Default mutating tool names blocked by `plan_mode_gate` in read-only phases
+ * (`plan` and `review`). Covers both DSH built-in names (lowercase) and
+ * common PascalCase names used by sibling harnesses.
+ */
 export const DEFAULT_WRITE_TOOLS = Object.freeze([
   'write',
   'edit',
@@ -26,6 +31,8 @@ const ALLOWED_TOP_KEYS = new Set([
   'exitToolName',
   'enterToolName',
   'reviewToolName',
+  'commandName',
+  'overridesPath',
   'initSessionWithPlanner',
   'injectGuidance',
   'tracePath',
@@ -60,7 +67,7 @@ function assertPositiveInt(value, label) {
   return value;
 }
 
-function resolveRole(raw, label) {
+export function resolveRole(raw, label) {
   assertPlainObject(raw, label);
   for (const key of Object.keys(raw)) {
     if (!ALLOWED_ROLE_KEYS.has(key)) {
@@ -71,16 +78,16 @@ function resolveRole(raw, label) {
     provider: assertNonEmptyString(raw.provider, `${label}.provider`),
     model: assertNonEmptyString(raw.model, `${label}.model`),
   };
-  if (raw.reasoningEffort !== undefined) {
+  if (raw.reasoningEffort !== undefined && raw.reasoningEffort !== null && raw.reasoningEffort !== '') {
     role.reasoningEffort = assertNonEmptyString(raw.reasoningEffort, `${label}.reasoningEffort`);
   }
-  if (raw.description !== undefined) {
+  if (raw.description !== undefined && raw.description !== null && raw.description !== '') {
     role.description = assertNonEmptyString(raw.description, `${label}.description`);
   }
   return Object.freeze(role);
 }
 
-function expandHome(filePath) {
+export function expandHome(filePath) {
   if (filePath === '~') return os.homedir();
   if (filePath.startsWith('~/')) return path.join(os.homedir(), filePath.slice(2));
   return filePath;
@@ -132,7 +139,6 @@ function resolveExecutors(raw) {
 
 /**
  * Validate and normalize Plan-Execute config.
- * Supports single `executor`, named multi-model `executors`, and optional read-only `reviewer`.
  */
 export function resolveConfig(raw) {
   assertPlainObject(raw, 'root');
@@ -144,9 +150,10 @@ export function resolveConfig(raw) {
 
   const planner = resolveRole(raw.planner, 'planner');
   const { executors, defaultExecutor, executor } = resolveExecutors(raw);
-  const reviewer = raw.reviewer !== undefined ? resolveRole(raw.reviewer, 'reviewer') : null;
+  const reviewer = raw.reviewer !== undefined && raw.reviewer !== null
+    ? resolveRole(raw.reviewer, 'reviewer')
+    : null;
 
-  // Default 15 steps; 0 disables periodic cadence handback (failure/user-interrupt still work).
   const reviewCadence = raw.reviewCadence === undefined
     ? 15
     : assertNonNegativeInt(raw.reviewCadence, 'reviewCadence');
@@ -165,7 +172,6 @@ export function resolveConfig(raw) {
     ? 8
     : assertNonNegativeInt(raw.maxReviewSteps, 'maxReviewSteps');
 
-  // 0 disables consecutive-failure auto-latch; default 2.
   const failureHandbackThreshold = raw.failureHandbackThreshold === undefined
     ? 2
     : assertNonNegativeInt(raw.failureHandbackThreshold, 'failureHandbackThreshold');
@@ -194,9 +200,34 @@ export function resolveConfig(raw) {
     ? 'request_review'
     : assertNonEmptyString(raw.reviewToolName, 'reviewToolName');
 
-  const names = reviewer ? [exitToolName, enterToolName, reviewToolName] : [exitToolName, enterToolName];
+  // Validate all three tool names as distinct up front so enabling `reviewer` later via `/pe`
+  // cannot collide with an already-registered handoff tool.
+  const names = [exitToolName, enterToolName, reviewToolName];
   if (new Set(names).size !== names.length) {
     throw new Error('plan-execute config: tool names (exitToolName, enterToolName, reviewToolName) must all differ');
+  }
+
+  // Slash command name (lowercase, no leading slash); set `false` or `""` to disable command registration.
+  let commandName = 'pe';
+  if (raw.commandName === false || raw.commandName === null || raw.commandName === '') {
+    commandName = null;
+  } else if (raw.commandName !== undefined) {
+    const cleaned = assertNonEmptyString(raw.commandName, 'commandName').replace(/^\/+/, '').toLowerCase();
+    if (!/^[a-z0-9][a-z0-9_-]*$/.test(cleaned)) {
+      throw new Error(`plan-execute config: invalid commandName "${raw.commandName}"`);
+    }
+    commandName = cleaned;
+  }
+
+  // `undefined` defers to `$DSH_HOME/plan-execute-overrides.json` once Cordis mounts;
+  // explicit `false` / `null` / `""` opts out of persistence entirely.
+  let overridesPath;
+  if (raw.overridesPath === false || raw.overridesPath === null || raw.overridesPath === '') {
+    overridesPath = null;
+  } else if (raw.overridesPath === undefined) {
+    overridesPath = undefined;
+  } else {
+    overridesPath = expandHome(assertNonEmptyString(raw.overridesPath, 'overridesPath'));
   }
 
   const initSessionWithPlanner = raw.initSessionWithPlanner === undefined
@@ -227,10 +258,62 @@ export function resolveConfig(raw) {
     exitToolName,
     enterToolName,
     reviewToolName,
+    commandName,
+    overridesPath,
     initSessionWithPlanner,
     injectGuidance,
     tracePath,
   });
+}
+
+/**
+ * Merge runtime role/cadence overrides onto the resolved base YAML config and re-validate.
+ * Re-validating through `resolveConfig` guarantees `/pe` commands obey the same invariants
+ * (non-empty strings, cadence bounds, distinct tool names) as static startup config.
+ * Passing `null` for `reviewer` or an executor key explicitly deletes it.
+ */
+export function applyConfigOverrides(baseConfig, overrides) {
+  if (!overrides || typeof overrides !== 'object') return baseConfig;
+  const nextExecutors = { ...baseConfig.executors, ...(overrides.executors ?? {}) };
+  // Remove explicitly deleted executor tiers (`null`)
+  for (const [k, v] of Object.entries(nextExecutors)) {
+    if (v === null) delete nextExecutors[k];
+  }
+  const nextDefault = overrides.defaultExecutor ?? (
+    Object.hasOwn(nextExecutors, baseConfig.defaultExecutor)
+      ? baseConfig.defaultExecutor
+      : Object.keys(nextExecutors)[0]
+  );
+
+  const rawMerged = {
+    planner: overrides.planner ?? baseConfig.planner,
+    executors: nextExecutors,
+    defaultExecutor: nextDefault,
+    reviewCadence: overrides.reviewCadence ?? baseConfig.reviewCadence,
+    maxAllowedReviewCadence: baseConfig.maxAllowedReviewCadence,
+    maxReviewSteps: overrides.maxReviewSteps ?? baseConfig.maxReviewSteps,
+    failureHandbackThreshold: overrides.failureHandbackThreshold ?? baseConfig.failureHandbackThreshold,
+    reviewOnUserMessage: baseConfig.reviewOnUserMessage,
+    writeTools: [...baseConfig.writeTools],
+    exitToolName: baseConfig.exitToolName,
+    enterToolName: baseConfig.enterToolName,
+    reviewToolName: baseConfig.reviewToolName,
+    commandName: baseConfig.commandName ?? false,
+    overridesPath: baseConfig.overridesPath === undefined ? undefined : (baseConfig.overridesPath ?? false),
+    initSessionWithPlanner: baseConfig.initSessionWithPlanner,
+    injectGuidance: baseConfig.injectGuidance,
+    ...(baseConfig.tracePath ? { tracePath: baseConfig.tracePath } : {}),
+  };
+
+  if (overrides.reviewer === null) {
+    // explicitly disabled
+  } else if (overrides.reviewer !== undefined) {
+    rawMerged.reviewer = overrides.reviewer;
+  } else if (baseConfig.reviewer) {
+    rawMerged.reviewer = baseConfig.reviewer;
+  }
+
+  return resolveConfig(rawMerged);
 }
 
 export function roleToSelection(role) {

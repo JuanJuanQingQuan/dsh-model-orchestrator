@@ -1,8 +1,13 @@
+/**
+ * Durable session event type appended on phase transitions and checkpoint latches.
+ * Kept compact so resuming a long session replays quickly without bloating logs.
+ */
 export const PLAN_EXECUTE_EVENT = 'plan-execute/state';
 
 /**
  * Build initial per-session orchestration state.
- * Always starts in `plan` phase (read-only) with planner model.
+ * Every fresh session starts in `plan` (read-only) so the planner model investigates
+ * root causes and locks down contracts before any mutating tool can run.
  */
 export function createInitialState(config) {
   return {
@@ -22,8 +27,9 @@ export function createInitialState(config) {
 }
 
 /**
- * Resolve requested per-plan review_cadence.
- * Only operator config may set 0 to disable periodic review; model overrides must be >= 1.
+ * Resolve per-plan `review_cadence` passed to `exit_plan_mode`.
+ * Only operator config may set `0` to disable periodic checkpoints; model-supplied
+ * overrides must be positive integers (`>= 1`) so the model cannot turn off supervision.
  */
 export function resolveCadence(requested, config) {
   if (requested === undefined || requested === null) {
@@ -54,8 +60,9 @@ export function resolveExecutorName(requested, config) {
 }
 
 /**
- * Plan (or Review) -> Execute transition triggered by `exit_plan_mode(plan, executor?, review_cadence?)`.
- * Rejected while already in execute phase to prevent self-resetting cadence/gates.
+ * Transition `plan` (or `review`) -> `execute` on `exit_plan_mode`.
+ * Intentionally rejects calls while already in `execute` so the executor model
+ * cannot reset `execInvocations` or bypass its own `review_cadence` ceiling.
  */
 export function exitPlanMode(state, { plan, executor, reviewCadence }, config, now = Date.now()) {
   if (state.phase === 'execute') {
@@ -167,8 +174,11 @@ export function enterPlanMode(state, { reason }, config, now = Date.now()) {
 }
 
 /**
- * Latch reviewDue=true during execute or review phase.
- * plan_mode_gate refuses all tools except enter_plan_mode until report or PlanHandback.
+ * Stage-1 checkpoint enforcement: latch `reviewDue=true` without switching models yet.
+ * Keeping the active model for one final turn lets `plan_mode_gate` block every tool
+ * except `enter_plan_mode`, compelling a structured status report before the planner
+ * resumes. If that turn produces plain text instead, `onAssistantStepCompleted` triggers
+ * Stage-2 `PlanHandback` to forcibly switch control back to `planner`.
  */
 export function latchReviewDue(state, reason, noticeText) {
   if (state.phase === 'plan' || state.reviewDue) {
@@ -186,9 +196,11 @@ export function latchReviewDue(state, reason, noticeText) {
 }
 
 /**
- * Record one completed assistant invocation in execute/review phase.
- * If reviewDue was already latched and the active model ignored it (no enter_plan_mode call),
- * triggers PlanHandback: forces immediate switch back to planner.
+ * Advance invocation counters after each `assistant/message` completes.
+ * Skips counting when the same message already invoked a handoff tool so voluntary
+ * transitions are not raced by a step-cap latch. If `reviewDue` was already latched
+ * and the active model emitted plain text instead of calling `enter_plan_mode`,
+ * triggers `PlanHandback` to forcibly switch control back to `planner`.
  */
 export function onAssistantStepCompleted(state, { calledEnterPlan, calledExitPlan, calledRequestReview }, config, now = Date.now()) {
   if (state.phase === 'plan' || calledEnterPlan || calledExitPlan || calledRequestReview) {
@@ -251,8 +263,9 @@ export function onAssistantStepCompleted(state, { calledEnterPlan, calledExitPla
 }
 
 /**
- * Track tool execution outcome in execute phase.
- * Consecutive failures reaching failureHandbackThreshold latch reviewDue.
+ * Track final tool outcomes during `execute` to trigger failure-based handbacks.
+ * Gate denials and handoff tools are ignored so a blocked probe or invalid handoff
+ * argument never inflates `consecutiveFailures` prematurely.
  */
 export function onToolOutcome(state, { toolName, isError, isGateDenial }, config) {
   if (
