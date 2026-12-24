@@ -10,64 +10,34 @@ In long-horizon tasks, intelligence demand is uneven: only ~10–20% of steps re
 
 Read the full architecture and design guide: [docs/DESIGN.md](docs/DESIGN.md) | [docs/DESIGN.zh-CN.md](docs/DESIGN.zh-CN.md).
 
-## Architecture
+## Runtime Hook Flow
 
-### 1. Phase State Machine & Hard Checkpoints
-
-Every session moves through three explicit phases on a single trajectory, so switching models never spins up a separate sub-window or drops tool history:
+At runtime, the plugin registers a static policy section, intercepts tool calls with `ctx.tools.guard()`, tracks errors and step caps via DSH lifecycle events, and exposes `/orch` for zero-token hot-swapping:
 
 ```mermaid
-stateDiagram-v2
-    [*] --> LEAD : New session (initSessionWithPlanner)
-    LEAD --> EXECUTE : delegate_execution(brief, executor?, review_cadence?)
-    EXECUTE --> LEAD : return_to_lead(report) / PlanHandback
-    LEAD --> REVIEW : request_review(scope, summary?)
-    EXECUTE --> REVIEW : request_review(scope, summary?)
-    REVIEW --> LEAD : return_to_lead(report) / PlanHandback
-    REVIEW --> EXECUTE : delegate_execution(brief, executor?)
-    state EXECUTE {
-        [*] --> Running
-        Running --> ReviewDue : cadence cap / 2x tool errors / user input
-        ReviewDue --> [*] : return_to_lead required (else forced PlanHandback)
-    }
+flowchart TB
+    Init["agent/created"] --> Sel["agent.model.select(planner)<br/>(LEAD phase)"]
+    SP["ctx.systemPrompt.section()<br/>static policy"] -. "never mutates" .-> Step["Model Step"]
+    Sel --> Step
+
+    Step --> |"tool call"| Gate["ctx.tools.guard()"]
+    Gate --> |"blocked: LEAD/REVIEW write<br/>or reviewDue latched"| Step
+    Gate --> |"handoff tool"| Handoff["delegate_execution / request_review / return_to_lead<br/>→ agent.model.select(next role)"]
+    Gate --> |"normal tool"| Res["tools/result<br/>(track consecutiveFailures)"]
+
+    Step --> |"assistant/message"| Ev["session/event<br/>(step count / PlanHandback)"]
+    Res -. "2x errors → reviewDue" .-> Pre["agent/pre-step<br/>(trailing notice only)"]
+    Ev -. "cadence cap → reviewDue<br/>or forced PlanHandback" .-> Pre
+    U["New User Input"] -. "reviewOnUserMessage" .-> Pre
+    Pre --> Step
+
+    Cmd["/orch command"] -. "hot-swap & persist<br/>orchestrator-overrides.json" .-> Sel
 ```
 
-- **`LEAD` (planner)**: Handles exploration, trade-offs, contracts, and core code snippets. Mutating tools are gated when `blockWriteInLead: true` (default) so frontier tokens aren't burned on routine edits.
-- **`EXECUTE` (executor tier)**: Unlocks file edits and runs directed implementation, builds, and tests until finished or a checkpoint trips.
-- **`REVIEW` (optional reviewer)**: Always read-only and capped by `maxReviewSteps` to verify contracts, concurrency, error handling, and security without drifting into edits.
-- **Two-stage supervision (`ReviewDue` → `PlanHandback`)**: Tripping `reviewCadence`, `failureHandbackThreshold`, or a mid-execution user message first locks every tool except `return_to_lead` so the active model reports status; if it ignores the gate and replies with plain text, `PlanHandback` forcibly hands control back to `LEAD`.
+- **No core session-log pollution**: Active phase state stays in memory; optional `tracePath` writes a separate JSONL cost ledger.
+- **Static prefix, dynamic tail**: Only tool results and trailing `agent/pre-step` notices change across phases, protecting prefix KV caches.
 
-### 2. Same-Trajectory Switching & Prefix KV Cache Flow
-
-The diagram below traces a normal user request from start to finish and shows why prefix KV caches stay usable across model switches:
-
-```mermaid
-sequenceDiagram
-    participant U as User
-    participant H as DSH Host + Orchestrator
-    participant L as LEAD (Strong Model)
-    participant E as EXECUTOR (Fast/Cheap Model)
-    participant Log as Append-Only Session Log
-
-    Note over H,Log: Static systemPrompt section (prefix KV cache safe)
-    U->>H: Normal task prompt (no mode hints)
-    H->>L: Step 1..k (writes gated if blockWriteInLead=true)
-    L->>Log: Read files, design contracts, core snippets
-    L->>H: delegate_execution(brief, executor?)
-    H->>H: agent.model.select(executor)
-    H->>E: Same full history + brief tool result
-    E->>Log: Edits, builds, tests (zero summary loss)
-    alt Checkpoint latched (reviewCadence / 2x failures / user msg)
-        H->>E: Refuse all tools except return_to_lead
-        E->>H: return_to_lead(report) (or forced PlanHandback)
-    end
-    H->>H: agent.model.select(planner)
-    H->>L: Review actual diffs & conclude
-```
-
-- **Strictly static system prompt**: `model-orchestrator:policy` never interpolates `phase`, step counters, or `reviewDue`. Every dynamic transition enters through append-only tool results or trailing `agent/pre-step` notices, keeping the leading prefix byte-identical.
-- **Zero-prompt UX**: Users ask normal engineering questions without mentioning modes or tools; `ctx.tools.guard()` and `agent.model.select()` drive the handoffs underneath.
-- **Real cost trade-off**: Because providers isolate KV caches per model/endpoint, switching incurs a cold-start prefill on the target model. Orchestration wins when the capability/price gap between `LEAD` and `EXECUTOR` is wide enough (and enough routine steps get offloaded) to outweigh that extra prefill.
+For the phase state machine, prefix KV cache sequence diagram, and intelligence-demand design rationale, see [docs/DESIGN.md](docs/DESIGN.md) | [docs/DESIGN.zh-CN.md](docs/DESIGN.zh-CN.md).
 
 ## Highlights
 

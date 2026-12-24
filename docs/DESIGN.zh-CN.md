@@ -35,21 +35,25 @@
 2. **同轨迹切模型干体力活（`execute` 阶段）**：`delegate_execution` 解开写文件限制，同时调用 DSH 原生 `agent.model.select()`，把下一 `Step` 切到指定的 `executor` 模型。两边共用同一份 DSH 会话日志，执行模型直接看到强模型刚读过的所有文件和工具结果，零摘要折损。
 3. **可选的只读独立终审（`review` 阶段）**：配置了 `reviewer` 角色时，可调用 `request_review` 切入受 `maxReviewSteps` 约束的只读审查阶段，专门核对跨文件契约、并发竞态、异常处理与安全边界。
 
-```text
-          delegate_execution(brief, executor?, review_cadence?)
-  ┌──────┐ ──────────────────────────────────────────────► ┌─────────┐
-  │ PLAN │                                                 │ EXECUTE │
-  │(只读)│ ◄────────────────────────────────────────────── │ (可读写)│
-  └──┬───┘      return_to_lead(report) / PlanHandback     └────┬────┘
-     │ ▲                                                        │
-     │ │  return_to_lead(report)                                │
-     │ │  或 PlanHandback                                       │
-     ▼ │                                                        │
-  ┌────────┐ ◄──────────────────────────────────────────────────┘
-  │ REVIEW │          request_review(scope, summary?)
-  │ (只读) │          [配置了 reviewer 角色时启用]
-  └────────┘
+整个会话始终运行在同一条轨迹上，靠三个显式阶段管住「谁来决策、谁能改文件、什么时候必须回来汇报」：
+
+```mermaid
+stateDiagram-v2
+    [*] --> LEAD : 新会话默认绑定 planner
+    LEAD --> EXECUTE : delegate_execution(brief, executor?, review_cadence?)
+    EXECUTE --> LEAD : return_to_lead(report) / PlanHandback
+    LEAD --> REVIEW : request_review(scope, summary?)
+    EXECUTE --> REVIEW : request_review(scope, summary?)
+    REVIEW --> LEAD : return_to_lead(report) / PlanHandback
+    REVIEW --> EXECUTE : delegate_execution(brief, executor?)
+    state EXECUTE {
+        [*] --> Running
+        Running --> ReviewDue : 步数上限 / 连续报错 / 用户插话
+        ReviewDue --> [*] : 仅放行 return_to_lead (否则 PlanHandback 强切回)
+    }
 ```
+
+- **为什么要分 `ReviewDue` 和 `PlanHandback` 两步**：触发复查后先留当前模型跑最后一轮「只放行 `return_to_lead`」的收尾 turn，让它主动交出已完成项、测试结果和卡点；只有当它无视门控直接回纯文本时，`PlanHandback` 才硬切回 `LEAD`。
 
 ### 切换与回收全靠运行时硬门控驱动
 
@@ -70,6 +74,30 @@
 ### 历史只追加才能保住前缀缓存
 
 中途切模型省不省钱，取决于切回来那一下能不能命中前序 KV Cache：
+
+```mermaid
+sequenceDiagram
+    participant U as 用户
+    participant H as DSH 宿主 + Orchestrator
+    participant L as LEAD (强模型)
+    participant E as EXECUTOR (高速廉价模型)
+    participant Log as 只追加会话历史
+
+    Note over H,Log: 静态 systemPrompt 策略 (保活前缀 KV Cache)
+    U->>H: 正常提业务需求 (无需提示模式名)
+    H->>L: 探索与决策 (blockWriteInLead=true 时拦截写工具)
+    L->>Log: 读源码、定契约、给出核心代码片段
+    L->>H: delegate_execution(brief, executor?)
+    H->>H: agent.model.select(executor)
+    H->>E: 直接继承同一条历史 + brief 工具结果
+    E->>Log: 改码、构建、跑测试 (零摘要折损)
+    alt 触发复查门控 (reviewCadence / 连续报错 / 用户插话)
+        H->>E: 锁死除 return_to_lead 外的全部工具
+        E->>H: return_to_lead(report) (无视则 PlanHandback 强切回)
+    end
+    H->>H: agent.model.select(planner)
+    H->>L: 核查实际 Diff 与测试结果后收口
+```
 
 1. **历史只追加，工具表固定不变**：对话消息和工具输出全程只往后追加，所有交接工具在插件启动时一次性注册，跨阶段绝不增删工具定义。`Planner → Executor → Planner` 切回强模型时，前序历史跟离开时逐字节一致，只要没超厂商缓存 TTL，首轮就能直接命中旧前缀缓存。
 2. **DSH 原生隔离跨模型思考链**：DSH 底层的 `@earendil-works/pi-ai` 在 `transformMessages` 里按 `provider + api + model` 检查 `isSameModel`：

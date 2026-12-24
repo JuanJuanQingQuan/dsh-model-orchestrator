@@ -35,21 +35,25 @@ Existing multi-model cost-reduction patterns each break down on long-horizon cod
 2. **Same-trajectory handoff (`execute` phase)**: Calling `delegate_execution` unlocks file editing and binds the next step to the selected `executor` model via DSH's native `agent.model.select()`. Because both models read from the exact same append-only DSH session log, the Executor sees every file read and tool output already gathered, with zero summary loss.
 3. **Optional read-only verification (`review` phase)**: When a `reviewer` role is configured, `request_review` switches the session into a read-only review phase bounded by `maxReviewSteps` to inspect contracts, concurrency, error handling, and security before concluding.
 
-```text
-          delegate_execution(brief, executor?, review_cadence?)
-  ┌──────┐ ──────────────────────────────────────────────► ┌─────────┐
-  │ PLAN │                                                 │ EXECUTE │
-  │(R/O) │ ◄────────────────────────────────────────────── │  (R/W)  │
-  └──┬───┘      return_to_lead(report) / PlanHandback     └────┬────┘
-     │ ▲                                                        │
-     │ │  return_to_lead(report)                                │
-     │ │  or PlanHandback                                       │
-     ▼ │                                                        │
-  ┌────────┐ ◄──────────────────────────────────────────────────┘
-  │ REVIEW │          request_review(scope, summary?)
-  │ (R/O)  │          [enabled when `reviewer` is configured]
-  └────────┘
+Every session moves through three explicit phases on a single trajectory, so switching models never spins up a separate sub-window or drops tool history:
+
+```mermaid
+stateDiagram-v2
+    [*] --> LEAD : New session (initSessionWithPlanner)
+    LEAD --> EXECUTE : delegate_execution(brief, executor?, review_cadence?)
+    EXECUTE --> LEAD : return_to_lead(report) / PlanHandback
+    LEAD --> REVIEW : request_review(scope, summary?)
+    EXECUTE --> REVIEW : request_review(scope, summary?)
+    REVIEW --> LEAD : return_to_lead(report) / PlanHandback
+    REVIEW --> EXECUTE : delegate_execution(brief, executor?)
+    state EXECUTE {
+        [*] --> Running
+        Running --> ReviewDue : cadence cap / 2x tool errors / user input
+        ReviewDue --> [*] : return_to_lead required (else forced PlanHandback)
+    }
 ```
+
+- **Why `ReviewDue` precedes `PlanHandback`**: Keeping the active model for one final locked turn lets it hand back a structured summary (completed edits, test output, open blockers) instead of switching abruptly. Only if it ignores the gate does `PlanHandback` force the return to `LEAD`.
 
 ### Runtime Supervision Without User Prompting
 
@@ -70,6 +74,30 @@ Users issue ordinary task prompts ("fix the bug in `retry_budget.py` and make te
 ### Preserving Prefix KV Cache Across Model Switches
 
 Switching models mid-session only saves money if prefix caches survive across transitions:
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant H as DSH Host + Orchestrator
+    participant L as LEAD (Strong Model)
+    participant E as EXECUTOR (Fast/Cheap Model)
+    participant Log as Append-Only Session Log
+
+    Note over H,Log: Static systemPrompt section (prefix KV cache safe)
+    U->>H: Normal task prompt (no mode hints)
+    H->>L: Step 1..k (writes gated if blockWriteInLead=true)
+    L->>Log: Read files, design contracts, core snippets
+    L->>H: delegate_execution(brief, executor?)
+    H->>H: agent.model.select(executor)
+    H->>E: Same full history + brief tool result
+    E->>Log: Edits, builds, tests (zero summary loss)
+    alt Checkpoint latched (reviewCadence / 2x failures / user msg)
+        H->>E: Refuse all tools except return_to_lead
+        E->>H: return_to_lead(report) (or forced PlanHandback)
+    end
+    H->>H: agent.model.select(planner)
+    H->>L: Review actual diffs & conclude
+```
 
 1. **Append-only history & static tool catalog**: Conversation history is never rewritten in place, and all configured handoff tools are registered once at startup. When control moves `Planner → Executor → Planner`, the Planner's historical prefix matches its previous turn byte-for-byte, enabling immediate prefix-cache hits on the first step back (within the provider's cache TTL).
 2. **Native cross-model thinking isolation**: DSH's `dsh-llm-pi-ai` normalizes messages through `@earendil-works/pi-ai` (`transformMessages`), checking `isSameModel` (`provider + api + model`):

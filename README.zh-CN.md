@@ -10,64 +10,34 @@
 
 完整背景、原理、缓存分析与评测方法见设计方案：[docs/DESIGN.zh-CN.md](docs/DESIGN.zh-CN.md) | [docs/DESIGN.md](docs/DESIGN.md)。
 
-## 原理与状态机
+## 运行时 Hook 与门控流程
 
-### 1. 三阶段状态机与硬门控
-
-整个会话始终运行在同一条轨迹上，靠三个显式阶段管住「谁来决策、谁能改文件、什么时候必须回来汇报」：
+插件挂载后，靠静态提示词注册、`ctx.tools.guard()` 硬门控、生命周期事件监听和 `/orch` 命令组成运行时闭环：
 
 ```mermaid
-stateDiagram-v2
-    [*] --> LEAD : 新会话默认绑定 planner
-    LEAD --> EXECUTE : delegate_execution(brief, executor?, review_cadence?)
-    EXECUTE --> LEAD : return_to_lead(report) / PlanHandback
-    LEAD --> REVIEW : request_review(scope, summary?)
-    EXECUTE --> REVIEW : request_review(scope, summary?)
-    REVIEW --> LEAD : return_to_lead(report) / PlanHandback
-    REVIEW --> EXECUTE : delegate_execution(brief, executor?)
-    state EXECUTE {
-        [*] --> Running
-        Running --> ReviewDue : 步数上限 / 连续报错 / 用户插话
-        ReviewDue --> [*] : 仅放行 return_to_lead (否则 PlanHandback 强切回)
-    }
+flowchart TB
+    Init["agent/created"] --> Sel["agent.model.select(planner)<br/>(默认进入 LEAD)"]
+    SP["ctx.systemPrompt.section()<br/>严格静态策略"] -. "全程不变" .-> Step["模型 Step"]
+    Sel --> Step
+
+    Step --> |"调用工具"| Gate["ctx.tools.guard()"]
+    Gate --> |"拦截: LEAD/REVIEW 写工具<br/>或 reviewDue 已锁存"| Step
+    Gate --> |"交接工具"| Handoff["delegate_execution / request_review / return_to_lead<br/>→ agent.model.select(目标模型)"]
+    Gate --> |"普通工具"| Res["tools/result<br/>(累计 consecutiveFailures)"]
+
+    Step --> |"assistant/message"| Ev["session/event<br/>(计步 / PlanHandback)"]
+    Res -. "连败达阈值 → reviewDue" .-> Pre["agent/pre-step<br/>(仅在尾部追加 notice)"]
+    Ev -. "步数到上限 → reviewDue<br/>或强切回 PlanHandback" .-> Pre
+    U["用户中途插话"] -. "reviewOnUserMessage" .-> Pre
+    Pre --> Step
+
+    Cmd["/orch 命令"] -. "热换并持久化<br/>orchestrator-overrides.json" .-> Sel
 ```
 
-- **`LEAD`（强模型）**：负责探索定位、方案取舍、接口契约和核心代码片段。默认开启 `blockWriteInLead: true` 拦住写文件工具，避免把昂贵 Token 浪费在常规体力活上。
-- **`EXECUTE`（执行档位）**：放开文件写入，按交接的 `<brief>` 完成批量改码、构建和测试，直到做完或触发复查门控。
-- **`REVIEW`（可选审查员）**：始终只读且受 `maxReviewSteps` 限制，专门排查契约、并发、异常处理和安全边界。
-- **两段式兜底（`ReviewDue` → `PlanHandback`）**：步数到上限、连续报错或用户中途插话时，第一段先锁死除 `return_to_lead` 外的全部工具，逼执行模型先交状态报告；万一模型无视门控直接回纯文本，第二段 `PlanHandback` 会强制把控制权切回 `LEAD`。
+- **不污染核心会话日志**：当前阶段状态只放内存；开启 `tracePath` 后单独写入 JSONL 成本账本。
+- **静态前缀、动态尾部**：所有阶段变更与复查提醒都只通过只追加消息传递，尽量保住前缀 KV Cache。
 
-### 2. 同轨迹切换与前缀 KV Cache 时序
-
-下面这条时序图展示一次普通提问如何在不提示模式名的前提下完成切模接力，同时尽可能保住前缀缓存：
-
-```mermaid
-sequenceDiagram
-    participant U as 用户
-    participant H as DSH 宿主 + Orchestrator
-    participant L as LEAD (强模型)
-    participant E as EXECUTOR (高速廉价模型)
-    participant Log as 只追加会话历史
-
-    Note over H,Log: 静态 systemPrompt 策略 (保活前缀 KV Cache)
-    U->>H: 正常提业务需求 (无需提示模式名)
-    H->>L: 探索与决策 (blockWriteInLead=true 时拦截写工具)
-    L->>Log: 读源码、定契约、给出核心代码片段
-    L->>H: delegate_execution(brief, executor?)
-    H->>H: agent.model.select(executor)
-    H->>E: 直接继承同一条历史 + brief 工具结果
-    E->>Log: 改码、构建、跑测试 (零摘要折损)
-    alt 触发复查门控 (reviewCadence / 连续报错 / 用户插话)
-        H->>E: 锁死除 return_to_lead 外的全部工具
-        E->>H: return_to_lead(report) (无视则 PlanHandback 强切回)
-    end
-    H->>H: agent.model.select(planner)
-    H->>L: 核查实际 Diff 与测试结果后收口
-```
-
-- **系统提示词严格静态**：`model-orchestrator:policy` 里不拼接 `phase`、步数或 `reviewDue`；所有动态状态变化都只通过只追加的 tool result 和 `agent/pre-step` 尾部提醒传入，避免改写开头导致前缀缓存整体失效。
-- **用户侧零心智负担**：照常提业务需求即可，交接由 `ctx.tools.guard()` 和 `agent.model.select()` 在运行时闭环驱动。
-- **真实的成本边界**：不同模型/端点之间的 KV Cache 通常互相隔离，切换一次会产生冷启动 prefill。只有当 `LEAD` 与 `EXECUTOR` 的价差足够大、且卸载了足够多常规步骤时，省下来的时间与费用才能盖过冷启动开销。
+完整的三阶段状态机、前缀 KV Cache 时序图和按智能需求拆分的设计理念见：[docs/DESIGN.zh-CN.md](docs/DESIGN.zh-CN.md) | [docs/DESIGN.md](docs/DESIGN.md)。
 
 ## 核心能力
 
