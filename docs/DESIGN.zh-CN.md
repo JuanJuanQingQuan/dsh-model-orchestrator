@@ -4,12 +4,12 @@
 
 ## 长程编码任务的难度分布本来就不均匀
 
-跑一轮完整的多文件研发任务，模型在每一步干的活差别很大：
+跑一轮完整的多文件研发任务，模型在每一步需要的智能差得很大：
 
-- **高难度决策只占一两成步数**：顺着调用链定位隐蔽根因、敲定跨模块接口契约、写出核心算法片段，以及测试报错后的边界复查。
-- **常规高 IO 操作占了八九成步数**：读文件、按既定方案改代码、跑编译和单测、看终端输出。随着对话越拉越长，真正烧掉大头输入 Token 的恰恰是中后段这些体力活。
+- **需要高智能决策的步骤只占一两成**：前期探索式调研、理解需求与权衡取舍、敲定跨模块契约、写出核心代码片段或伪代码，以及测试报错后的边界复查与纠偏。
+- **只需按既定思路推进的常规执行占了八九成**：在编码场景里，常见的例子有方向确定后的定向读写与搜索、批量改代码、跑编译和单测、翻日志。真正烧掉大头输入 Token 的往往是中后段这些步骤。
 
-全程绑死旗舰模型，大量常规读写都在付高价；反过来从头到尾用便宜小模型，前期切入点一旦选歪，后面几十轮全在打补丁。
+同样是「读文件、搜代码」，**前期探索式调研**需要上下文推理，留在强模型；**执行阶段的定向读写与搜索**难度低得多，才适合交给执行模型。划线的标准在于**哪些步需要高智能决策，哪些步只是常规执行**（顺着「前高后低」分配智能，而不是机械拆成「写文档」和「写代码」）。而且**强弱模型的能力与价格差必须够大**——两者差距不大时，双模型切换反而可能不如单模型或更轻的方案划算。
 
 ---
 
@@ -31,18 +31,18 @@
 
 ### 把难度聚到前半段，在同一条轨迹上接力
 
-1. **只读前置定方案（`plan` 阶段）**：新会话默认绑定 `planner` 强模型并锁死写文件工具。强模型只能读源码、查上下文，摸清根因后调用 `exit_plan_mode`，把目标文件、关键代码片段、验收命令和止损条件（`Re-plan if`）一次性装进 `<plan>` 交棒。
-2. **同轨迹切模型干体力活（`execute` 阶段）**：`exit_plan_mode` 解开写文件限制，同时调用 DSH 原生 `agent.model.select()`，把下一 `Step` 切到指定的 `executor` 模型。两边共用同一份 DSH 会话日志，执行模型直接看到强模型刚读过的所有文件和工具结果，零摘要折损。
+1. **只读前置定方案（`plan` 阶段）**：新会话默认绑定 `planner` 强模型并锁死写文件工具。强模型只能读源码、查上下文，摸清根因后调用 `handoff_to_execute`，把目标文件、关键代码片段、验收命令和止损条件（`Re-plan if`）一次性装进 `<plan>` 交棒。
+2. **同轨迹切模型干体力活（`execute` 阶段）**：`handoff_to_execute` 解开写文件限制，同时调用 DSH 原生 `agent.model.select()`，把下一 `Step` 切到指定的 `executor` 模型。两边共用同一份 DSH 会话日志，执行模型直接看到强模型刚读过的所有文件和工具结果，零摘要折损。
 3. **可选的只读独立终审（`review` 阶段）**：配置了 `reviewer` 角色时，可调用 `request_review` 切入受 `maxReviewSteps` 约束的只读审查阶段，专门核对跨文件契约、并发竞态、异常处理与安全边界。
 
 ```text
-          exit_plan_mode(plan, executor?, review_cadence?)
+          handoff_to_execute(plan, executor?, review_cadence?)
   ┌──────┐ ──────────────────────────────────────────────► ┌─────────┐
   │ PLAN │                                                 │ EXECUTE │
   │(只读)│ ◄────────────────────────────────────────────── │ (可读写)│
-  └──┬───┘      enter_plan_mode(reason) / PlanHandback     └────┬────┘
+  └──┬───┘      handoff_to_lead(reason) / PlanHandback     └────┬────┘
      │ ▲                                                        │
-     │ │  enter_plan_mode(reason)                               │
+     │ │  handoff_to_lead(reason)                               │
      │ │  或 PlanHandback                                       │
      ▼ │                                                        │
   ┌────────┐ ◄──────────────────────────────────────────────────┘
@@ -57,15 +57,15 @@
 
 - **动态阶段提示（`plan-execute:policy`）**：通过 `ctx.systemPrompt.section()` 按当前状态告知模型所处阶段、剩余步数预算和可切换的目标角色。
 - **工具硬门控（`ctx.tools.guard()`）**：
-  - `plan` 与 `review` 阶段直接拦截写文件工具（默认含 `write`、`edit`、`apply_patch`、`str_replace_editor`、`Write`、`Edit`、`MultiEdit`，支持经 `writeTools` 自定义）。强模型就算想顺手直接改代码也会被拦回，只能走 `exit_plan_mode` 交棒。
-  - `execute` 或 `review` 阶段一旦锁存 `reviewDue`，除 `enter_plan_mode` 外的**全部工具**都会被拒绝，逼当前模型先交出一份包含已完成项、测试结果和卡点的状态报告。
+  - `plan` 与 `review` 阶段直接拦截写文件工具（默认含 `write`、`edit`、`apply_patch`、`str_replace_editor`、`Write`、`Edit`、`MultiEdit`，支持经 `writeTools` 自定义）。强模型就算想顺手直接改代码也会被拦回，只能走 `handoff_to_execute` 交棒。
+  - `execute` 或 `review` 阶段一旦锁存 `reviewDue`，除 `handoff_to_lead` 外的**全部工具**都会被拒绝，逼当前模型先交出一份包含已完成项、测试结果和卡点的状态报告。
 - **自动锁存 `reviewDue` 的触发条件**：
-  - **步数上限（`reviewCadence`）**：执行阶段默认跑满 `15` 步触发（审查阶段由 `maxReviewSteps` 控制，默认 `8` 步）。运维配置层设 `reviewCadence: 0` 可关闭周期复查；模型调 `exit_plan_mode` 传入的 `review_cadence` 覆盖值则强制要求为正整数（`1..maxAllowedReviewCadence`），防止模型自己把监督门控关掉。
+  - **步数上限（`reviewCadence`）**：执行阶段默认跑满 `15` 步触发（审查阶段由 `maxReviewSteps` 控制，默认 `8` 步）。该值与**执行模型的能力余量**直接相关：执行模型越强、越不易偏航且越会主动交回，阈值可调大；反之应调小。运维配置层设 `reviewCadence: 0` 可关闭周期复查；模型调 `handoff_to_execute` 传入的 `review_cadence` 覆盖值则强制要求为正整数（`1..maxAllowedReviewCadence`），防止模型自己把监督门控关掉。
   - **连续工具失败（`failureHandbackThreshold`）**：执行阶段工具连续报错达阈值（默认 `2` 次）立即锁存；门控自身的拦截和交接工具不计入失败，任一工具成功即归零。
   - **用户中途插话（`reviewOnUserMessage`）**：默认开启。执行阶段在 `agent/pre-step` 收到用户新消息时立即锁存，先把控制权拉回强模型评估需求变化。
 - **`PlanHandback` 强制接管与防自重置**：
-  - 锁存 `reviewDue` 后，假如执行模型无视门控、不调 `enter_plan_mode` 而直接回复纯文本，`PlanHandback` 会在该步结束时直接调用 `agent.model.select(planner)` 强切回强模型，并塞入 `[plan review]` 复查提醒。
-  - 处于 `execute` 阶段时再次调 `exit_plan_mode`（或处于 `review` 阶段时再次调 `request_review`）会直接报错拒绝，堵死执行模型给自己重置步数预算的口子。
+  - 锁存 `reviewDue` 后，假如执行模型无视门控、不调 `handoff_to_lead` 而直接回复纯文本，`PlanHandback` 会在该步结束时直接调用 `agent.model.select(planner)` 强切回强模型，并塞入 `[plan review]` 复查提醒。
+  - 处于 `execute` 阶段时再次调 `handoff_to_execute`（或处于 `review` 阶段时再次调 `request_review`）会直接报错拒绝，堵死执行模型给自己重置步数预算的口子。
 
 ### 历史只追加才能保住前缀缓存
 
@@ -94,7 +94,7 @@ dsh plugin --profile web add /absolute/path/to/dsh-plugin-plan-execute
 DSH 启动时会自动加载 `$DSH_HOME/cordis.patch.yml`（即 `~/.dsh/cordis.patch.yml`，对所有 profile 生效；只想对 Web 生效则写进 `~/.dsh/profiles/web/cordis.patch.yml`）。先在 Web 界面 `Settings -> Models`（或直接在 `cordis.patch.yml`）配好模型，再补上 `plan-execute`：
 
 ```yaml
-# 保留默认 exit_plan_mode 工具名时，需关掉内置 plan-mode 避免重名冲突
+# 保留默认 handoff_to_execute 工具名时，需关掉内置 plan-mode 避免重名冲突
 - id: plan-mode
   disabled: true
 
@@ -176,5 +176,5 @@ dsh headless --permission-mode workspace-write --approval-policy never "修复�
 
 - **一次通过率**：不靠人工兜底的编译与测试通过率不能掉；
 - **实际账单金额**：按各模型 `(未缓存输入 × 输入单价) + (cacheReadTokens × 缓存单价) + (outputTokens × 输出单价)` 算真账，别只看总 Token 数；
-- **强模型回切缓存命中率**：看每次 `enter_plan_mode` 切回强模型首轮的 `cacheReadTokens / (inputTokens + cacheReadTokens)`；
+- **强模型回切缓存命中率**：看每次 `handoff_to_lead` 切回强模型首轮的 `cacheReadTokens / (inputTokens + cacheReadTokens)`；
 - **门控触发分布**：统计 `plan_mode_gate_denied`、`review_due_latched` 与 `plan_handback` 频次，据此把 `reviewCadence` 调到贴合自家仓库复杂度的步数。

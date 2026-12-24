@@ -68,12 +68,12 @@ export function exitPlanMode(state, { plan, executor, reviewCadence }, config, n
   if (state.phase === 'execute') {
     return {
       ok: false,
-      error: `Already in execute phase. Call ${config.enterToolName} to return to plan mode.`,
+      error: `Already in execute phase. Call ${config.enterToolName} to return control to the lead model.`,
       state,
     };
   }
   if (typeof plan !== 'string' || plan.trim() === '') {
-    return { ok: false, error: 'plan must be a non-empty string', state };
+    return { ok: false, error: 'brief must be a non-empty string', state };
   }
   const executorName = resolveExecutorName(executor, config);
   const targetRole = config.executors[executorName];
@@ -93,7 +93,7 @@ export function exitPlanMode(state, { plan, executor, reviewCadence }, config, n
       reviewDueReason: null,
       consecutiveFailures: 0,
       switchCount: state.switchCount + 1,
-      lastReason: 'exit_plan_mode',
+      lastReason: config.exitToolName,
       lastHandoffAt: now,
       pendingNotice: null,
     },
@@ -146,12 +146,12 @@ export function enterPlanMode(state, { reason }, config, now = Date.now()) {
   if (state.phase === 'plan') {
     return {
       ok: false,
-      error: `Already in plan phase. Call ${config.exitToolName} once the plan is ready.`,
+      error: `Already on the lead model. Call ${config.exitToolName} once key decisions and code snippets are ready to delegate.`,
       state,
     };
   }
   if (typeof reason !== 'string' || reason.trim() === '') {
-    return { ok: false, error: 'reason must be a non-empty status report string', state };
+    return { ok: false, error: 'report must be a non-empty status report string', state };
   }
   return {
     ok: true,
@@ -166,7 +166,7 @@ export function enterPlanMode(state, { reason }, config, now = Date.now()) {
       reviewDueReason: null,
       consecutiveFailures: 0,
       switchCount: state.switchCount + 1,
-      lastReason: 'enter_plan_mode',
+      lastReason: config.enterToolName,
       lastHandoffAt: now,
       pendingNotice: null,
     },
@@ -313,10 +313,10 @@ export function evaluateToolGate(state, toolName, config, writeToolSet) {
   }
 
   if (state.phase === 'plan') {
-    if (writeToolSet.has(toolName)) {
+    if (config.blockWriteInLead !== false && writeToolSet.has(toolName)) {
       return (
-        `plan_mode_gate: \`${toolName}\` is refused in PLAN mode (read-only). ` +
-        `Finish root-cause analysis and call \`${config.exitToolName}\` with a concrete plan before editing files.`
+        `execution_gate: \`${toolName}\` is blocked in LEAD phase to avoid spending strong-model tokens on routine edits. ` +
+        `Include the core code snippets/pseudocode and verification steps in \`${config.exitToolName}\` to delegate application and tests to the executor.`
       );
     }
     return undefined;

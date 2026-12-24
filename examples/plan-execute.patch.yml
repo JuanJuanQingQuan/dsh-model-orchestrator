@@ -1,11 +1,8 @@
 # Shared-trajectory Plan-Execute plugin configuration example for DeepSeek Harness (dsh).
 # Replace provider, model, and reasoningEffort with any models configured in your DSH profile.
 #
-# Disable the built-in `plan-mode` plugin to avoid colliding on the `exit_plan_mode` tool name.
-# Install first via:
-#   dsh plugin --profile web add /absolute/path/to/dsh-plugin-plan-execute
-# or replace `name` below with the plugin path/package name.
-
+# Default handoff tools (`handoff_to_execute`, `handoff_to_lead`) do not collide with built-in `plan-mode`.
+# You may optionally disable `plan-mode` if you don't want two separate planning flows active at once.
 - id: plan-mode
   disabled: true
 

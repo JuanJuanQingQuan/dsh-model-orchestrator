@@ -27,6 +27,7 @@ const ALLOWED_TOP_KEYS = new Set([
   'maxReviewSteps',
   'failureHandbackThreshold',
   'reviewOnUserMessage',
+  'blockWriteInLead',
   'writeTools',
   'exitToolName',
   'enterToolName',
@@ -180,6 +181,12 @@ export function resolveConfig(raw) {
     ? true
     : Boolean(raw.reviewOnUserMessage);
 
+  // When true (default), mutating file tools are refused in the lead phase so the strong model
+  // puts key code snippets in the handoff brief and offloads repetitive edits/builds/tests to the executor.
+  const blockWriteInLead = raw.blockWriteInLead === undefined
+    ? true
+    : Boolean(raw.blockWriteInLead);
+
   let writeTools = DEFAULT_WRITE_TOOLS;
   if (raw.writeTools !== undefined) {
     if (!Array.isArray(raw.writeTools)) {
@@ -190,11 +197,13 @@ export function resolveConfig(raw) {
     );
   }
 
+  // Named after the actual division of labor (high-intelligence decisions vs routine high-IO execution),
+  // avoiding the misleading "plan mode = prose-only doc" framing and colliding with built-in `exit_plan_mode`.
   const exitToolName = raw.exitToolName === undefined
-    ? 'exit_plan_mode'
+    ? 'handoff_to_execute'
     : assertNonEmptyString(raw.exitToolName, 'exitToolName');
   const enterToolName = raw.enterToolName === undefined
-    ? 'enter_plan_mode'
+    ? 'handoff_to_lead'
     : assertNonEmptyString(raw.enterToolName, 'enterToolName');
   const reviewToolName = raw.reviewToolName === undefined
     ? 'request_review'
@@ -254,6 +263,7 @@ export function resolveConfig(raw) {
     maxReviewSteps,
     failureHandbackThreshold,
     reviewOnUserMessage,
+    blockWriteInLead,
     writeTools,
     exitToolName,
     enterToolName,
@@ -294,6 +304,7 @@ export function applyConfigOverrides(baseConfig, overrides) {
     maxReviewSteps: overrides.maxReviewSteps ?? baseConfig.maxReviewSteps,
     failureHandbackThreshold: overrides.failureHandbackThreshold ?? baseConfig.failureHandbackThreshold,
     reviewOnUserMessage: baseConfig.reviewOnUserMessage,
+    blockWriteInLead: baseConfig.blockWriteInLead,
     writeTools: [...baseConfig.writeTools],
     exitToolName: baseConfig.exitToolName,
     enterToolName: baseConfig.enterToolName,

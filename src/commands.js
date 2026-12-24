@@ -92,7 +92,7 @@ export function formatStatusReport(controller, sessionId, cmdName) {
   }
   if (cmdName) {
     lines.push(
-      `Usage   : /${cmdName} status | models | planner <p>/<m> [effort] | executor [name] <p>/<m> [effort] | default <name> | reviewer <p>/<m> [effort]|off | cadence <n> | phase <plan|execute> | reset`,
+      `Usage   : /${cmdName} status | models | planner <p>/<m> [effort] | executor [name] <p>/<m> [effort] | default <name> | reviewer <p>/<m> [effort]|off | cadence <n> | phase <lead|execute> | reset`,
     );
   }
   return lines.join('\n');
@@ -276,10 +276,11 @@ export async function handleSlashCommand(controller, { agent, rawInput }) {
     if (sub === 'phase') {
       if (!agent) throw new Error('No active session agent to switch phase.');
       const target = (tokens[1] ?? '').toLowerCase();
-      if (target !== 'plan' && target !== 'execute') {
-        throw new Error(`Usage: /${cmdName} phase <plan|execute>`);
+      if (target !== 'lead' && target !== 'plan' && target !== 'execute') {
+        throw new Error(`Usage: /${cmdName} phase <lead|execute> [executor]`);
       }
-      const nextRole = controller.switchSessionPhase(agent, target, tokens[2]);
+      const normalized = target === 'lead' ? 'plan' : target;
+      const nextRole = controller.switchSessionPhase(agent, normalized, tokens[2]);
       return {
         kind: 'success',
         text: `Switched session phase to ${target.toUpperCase()} (${formatRole(nextRole)})`,

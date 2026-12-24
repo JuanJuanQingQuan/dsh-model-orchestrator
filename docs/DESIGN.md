@@ -2,14 +2,14 @@
 
 English | [简体中文](DESIGN.zh-CN.md)
 
-## Background: Cognitive Load Is Uneven Across a Coding Task
+## Background: Intelligence Demand Is Uneven Across a Task
 
-A typical multi-step software engineering session mixes two very different kinds of work:
+A typical multi-step software engineering session mixes steps with sharply different reasoning demands:
 
-- **High-reasoning decisions (~10–20% of steps)**: tracing subtle call chains, pinpointing root causes, defining cross-module contracts, writing core algorithm snippets, and reviewing edge cases after test runs.
-- **High-IO routine execution (~80–90% of steps)**: reading files, applying mechanical edits, running compilers, linters, and test suites, and checking command output. As conversation history grows, these routine steps account for most of the cumulative input token bill.
+- **High-intelligence decision steps (~10–20% of steps)**: open-ended exploratory research, requirement clarification, design trade-offs, cross-module contracts, core code snippets or pseudocode, and mid-run review/course-correction.
+- **Routine execution steps (~80–90% of steps)**: steps that follow established direction without needing frontier reasoning. In coding tasks, common examples include **directed** reads/searches, batch edits, builds/test loops, and log inspection — and they account for most cumulative input tokens as context grows.
 
-Running a frontier model for every step wastes budget on routine IO. Running a cheap model from start to finish fails as soon as an early architectural choice goes wrong.
+Even actions with the same tool name differ sharply by phase: **exploratory reading** stays on the Lead model, whereas **directed reading/editing/testing** after the path is locked moves to the Executor. The split boundary is **intelligence demand**, not "plan prose vs. writing code" and not IO volume alone. The capability and price gap between Lead and Executor must also be large enough to justify switching; when the gap is narrow, simpler strategies often win on cost.
 
 ---
 
@@ -32,17 +32,17 @@ Existing multi-model cost-reduction patterns each break down on long-horizon cod
 ### Reshaping the Task Curve on One Trajectory
 
 1. **Read-only front-loading (`plan` phase)**: Every fresh session starts on the configured `planner` model. Mutating file tools are blocked at the runtime boundary, so the Planner investigates the codebase read-only and produces a concrete `<plan>` containing target file paths, key code snippets or contracts, verification commands, and explicit `Re-plan if` stop conditions.
-2. **Same-trajectory handoff (`execute` phase)**: Calling `exit_plan_mode` unlocks file editing and binds the next step to the selected `executor` model via DSH's native `agent.model.select()`. Because both models read from the exact same append-only DSH session log, the Executor sees every file read and tool output already gathered, with zero summary loss.
+2. **Same-trajectory handoff (`execute` phase)**: Calling `handoff_to_execute` unlocks file editing and binds the next step to the selected `executor` model via DSH's native `agent.model.select()`. Because both models read from the exact same append-only DSH session log, the Executor sees every file read and tool output already gathered, with zero summary loss.
 3. **Optional read-only verification (`review` phase)**: When a `reviewer` role is configured, `request_review` switches the session into a read-only review phase bounded by `maxReviewSteps` to inspect contracts, concurrency, error handling, and security before concluding.
 
 ```text
-          exit_plan_mode(plan, executor?, review_cadence?)
+          handoff_to_execute(plan, executor?, review_cadence?)
   ┌──────┐ ──────────────────────────────────────────────► ┌─────────┐
   │ PLAN │                                                 │ EXECUTE │
   │(R/O) │ ◄────────────────────────────────────────────── │  (R/W)  │
-  └──┬───┘      enter_plan_mode(reason) / PlanHandback     └────┬────┘
+  └──┬───┘      handoff_to_lead(reason) / PlanHandback     └────┬────┘
      │ ▲                                                        │
-     │ │  enter_plan_mode(reason)                               │
+     │ │  handoff_to_lead(reason)                               │
      │ │  or PlanHandback                                       │
      ▼ │                                                        │
   ┌────────┐ ◄──────────────────────────────────────────────────┘
@@ -57,15 +57,15 @@ Users issue ordinary task prompts ("fix the bug in `retry_budget.py` and make te
 
 - **System-prompt phase policy (`plan-execute:policy`)**: Dynamically informs the active model of its current phase, remaining step budget, and available target roles.
 - **Hard tool gate (`ctx.tools.guard()`)**:
-  - In `plan` and `review` phases, mutating tools (`write`, `edit`, `apply_patch`, `str_replace_editor`, `Write`, `Edit`, `MultiEdit` — customizable via `writeTools`) are rejected before execution. Even if the Planner tries to edit files directly, the gate blocks the call and directs it to `exit_plan_mode`.
-  - Whenever `reviewDue` latches in `execute` or `review` phase, **every** tool except `enter_plan_mode` is rejected, compelling the active model to submit a structured status report.
+  - In `plan` and `review` phases, mutating tools (`write`, `edit`, `apply_patch`, `str_replace_editor`, `Write`, `Edit`, `MultiEdit` — customizable via `writeTools`) are rejected before execution. Even if the Planner tries to edit files directly, the gate blocks the call and directs it to `handoff_to_execute`.
+  - Whenever `reviewDue` latches in `execute` or `review` phase, **every** tool except `handoff_to_lead` is rejected, compelling the active model to submit a structured status report.
 - **Deterministic `reviewDue` checkpoint triggers**:
-  - **Step cadence (`reviewCadence`)**: Defaults to `15` steps in `execute` phase (`maxReviewSteps` defaults to `8` in `review` phase). Operators may set `reviewCadence: 0` in config to disable periodic checkpoints, whereas model-supplied `review_cadence` overrides must be positive integers (`1..maxAllowedReviewCadence`) so a model can never disable its own supervision gate.
+  - **Step cadence (`reviewCadence`)**: Defaults to `15` steps in `execute` phase (`maxReviewSteps` defaults to `8` in `review` phase). Tune this to the **Executor's capability margin**: stronger executors drift less and hand back more reliably, allowing larger cadences. Operators may set `reviewCadence: 0` in config to disable periodic checkpoints, whereas model-supplied `review_cadence` overrides must be positive integers (`1..maxAllowedReviewCadence`) so a model can never disable its own supervision gate.
   - **Consecutive tool failures (`failureHandbackThreshold`)**: Defaults to `2` consecutive failed tool runs in `execute` phase (gate denials and handoff tools are excluded; any succeeding tool resets the counter).
   - **User interjection (`reviewOnUserMessage`)**: Defaults to `true`. New user input arriving during `execute` phase latches `reviewDue` at `agent/pre-step` so the Planner evaluates requirement changes first.
 - **`PlanHandback` fallback & anti-reset guard**:
-  - If `reviewDue` is latched and the active model ignores the gate by replying with plain text instead of calling `enter_plan_mode`, `PlanHandback` forcibly switches `agent.model.select(planner)` for the next step and injects a `[plan review]` warning.
-  - Calling `exit_plan_mode` while already in `execute` phase (or `request_review` while in `review` phase) is rejected so an executor cannot reset its own step budget.
+  - If `reviewDue` is latched and the active model ignores the gate by replying with plain text instead of calling `handoff_to_lead`, `PlanHandback` forcibly switches `agent.model.select(planner)` for the next step and injects a `[plan review]` warning.
+  - Calling `handoff_to_execute` while already in `execute` phase (or `request_review` while in `review` phase) is rejected so an executor cannot reset its own step budget.
 
 ### Preserving Prefix KV Cache Across Model Switches
 
@@ -94,7 +94,7 @@ dsh plugin --profile web add /absolute/path/to/dsh-plugin-plan-execute
 DSH automatically loads `$DSH_HOME/cordis.patch.yml` (`~/.dsh/cordis.patch.yml` for all profiles, or `~/.dsh/profiles/web/cordis.patch.yml` for `web` only). Configure your models in `Settings -> Models` (or directly in `cordis.patch.yml`) and add `plan-execute`:
 
 ```yaml
-# Disable built-in plan-mode when keeping the default `exit_plan_mode` tool name
+# Disable built-in plan-mode when keeping the default `handoff_to_execute` tool name
 - id: plan-mode
   disabled: true
 
@@ -174,5 +174,5 @@ When benchmarking **Pure Planner** against **Plan-Execute** across 5–10 multi-
 
 1. **Task pass rate**: build and test pass rate without human intervention;
 2. **Billed cost**: `(uncached_input * input_price) + (cache_read * cached_input_price) + (output * output_price)` per model rather than raw token totals;
-3. **Planner cache recovery**: `cacheReadTokens / (inputTokens + cacheReadTokens)` on the first Planner step after `enter_plan_mode`;
+3. **Planner cache recovery**: `cacheReadTokens / (inputTokens + cacheReadTokens)` on the first Planner step after `handoff_to_lead`;
 4. **Gate behavior**: frequency of `plan_mode_gate_denied`, `review_due_latched` (`cadence_cap`, `consecutive_failures`, `user_message`), and `plan_handback` events to tune `reviewCadence`.

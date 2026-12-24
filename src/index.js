@@ -134,10 +134,14 @@ function renderPolicyText(state, config) {
     const execHint = Object.keys(config.executors).length > 1
       ? ` (pass \`executor\` from [${Object.keys(config.executors).join(', ')}], default "${config.defaultExecutor}")`
       : '';
+    const writeRule = config.blockWriteInLead !== false
+      ? `Direct file-write tools are gated in LEAD phase — write core code snippets/pseudocode directly inside \`${config.exitToolName}\` instead of applying edits yourself.`
+      : 'Use direct edits sparingly when a tiny change is cheaper than handing off.';
     const lines = [
-      `Plan Mode is ON (planner: ${plannerDesc}).`,
-      `Editing tools are refused by plan_mode_gate while in Plan Mode.`,
-      `Investigate read-only until root cause, target files, key code snippets/contracts, verification commands, and "Re-plan if" stop lines are solid, then call \`${config.exitToolName}\`${execHint} to hand execution to [${execDesc}] (default review_cadence=${config.reviewCadence}).`,
+      `LEAD phase active (${plannerDesc}).`,
+      `Split steps by intelligence demand, NOT "plan vs code" and NOT just IO volume: keep steps requiring high-intelligence decisions here (root-cause analysis, trade-offs, contracts, core code snippets/pseudocode, review/correction); once the path is clear, offload routine execution steps that no longer require frontier reasoning (e.g., applying edits, running builds/tests, broad reads, log checks) to [${execDesc}].`,
+      writeRule,
+      `Call \`${config.exitToolName}\`${execHint} with your brief (including concrete code snippets/pseudocode) once ready (default review_cadence=${config.reviewCadence}).`,
     ];
     if (config.reviewer) {
       lines.push(
@@ -153,9 +157,9 @@ function renderPolicyText(state, config) {
       ? `${state.reviewInvocations}/${config.maxReviewSteps} invocations`
       : `${state.reviewInvocations} invocations`;
     const base = [
-      `Review Mode is ON (reviewer: ${reviewerDesc}, ${stepInfo}, read-only).`,
-      'Editing tools are refused by plan_mode_gate. Inspect only targeted files/diffs and run read-only verification; report only evidence-backed P0–P2 defects with exact file:line.',
-      `Call \`${config.enterToolName}\` with your findings to return control to the planner.`,
+      `REVIEW phase active (reviewer: ${reviewerDesc}, ${stepInfo}, read-only).`,
+      'Editing tools are gated. Inspect only targeted files/diffs and run read-only verification; report only evidence-backed P0–P2 defects with exact file:line.',
+      `Call \`${config.enterToolName}\` with your findings to return control to the lead model.`,
     ];
     if (state.reviewDue) {
       base.push(
@@ -172,9 +176,9 @@ function renderPolicyText(state, config) {
     : `${state.execInvocations} invocations (periodic review off)`;
 
   const base = [
-    `Plan Mode is OFF (executor "${activeName}": ${formatRole(activeRole)}, ${cadenceInfo}).`,
-    `Carry out the plan in order and verify as specified.`,
-    `Call \`${config.enterToolName}\` with a structured status report if a verification fails twice, assumptions break, work goes outside the plan, or \`[plan review due]\` is requested.`,
+    `EXECUTE phase active (executor "${activeName}": ${formatRole(activeRole)}, ${cadenceInfo}).`,
+    `Carry out the routine execution steps defined in the brief and verify as specified.`,
+    `Call \`${config.enterToolName}\` with a concise status report if a verification fails twice, assumptions break, work needs high-intelligence decisions beyond the brief, or \`[plan review due]\` is requested.`,
   ];
   if (state.reviewDue) {
     base.push(
@@ -522,14 +526,14 @@ export class PlanExecuteController extends Service {
     // Keep parameter schema static (`type: 'string'` without a fixed enum) so runtime `/pe executor`
     // additions never invalidate prompt-cache tool schemas.
     const exitParameters = {
-      plan: {
+      brief: {
         type: 'string',
         required: true,
-        description: 'Actionable execution plan (may include concrete code snippets, exact file paths, test commands, and Re-plan conditions).',
+        description: 'Execution brief containing concrete core code snippets/pseudocode, exact target files, contracts, verification commands, and stop conditions (NOT just a high-level prose outline).',
       },
       executor: {
         type: 'string',
-        description: 'Optional named executor role to run this plan (omit to use defaultExecutor; available names are listed in the Plan-Execute system policy).',
+        description: 'Optional named executor role to run this delegated work (omit to use defaultExecutor; available names are listed in the system policy).',
       },
       review_cadence: {
         type: 'integer',
@@ -542,7 +546,7 @@ export class PlanExecuteController extends Service {
         name: this.config.exitToolName,
         host: 'independent',
         description:
-          'Leave PLAN (or REVIEW) mode and hand off this shared-trajectory session to an EXECUTOR model starting next step. Include target files, key code/contracts, verification commands, and "Re-plan if" stop conditions. Refused if already in execute mode.',
+          'Hand off routine execution steps that no longer require frontier reasoning (e.g., applying edits, running builds/tests, broad reads, log checks) to an EXECUTOR model starting next step. Include core code snippets/pseudocode, contracts, verification commands, and stop conditions directly in `brief`. Refused if already in execute phase.',
         parameters: exitParameters,
         output: {
           schema: {
@@ -564,9 +568,9 @@ export class PlanExecuteController extends Service {
               {
                 type: 'text',
                 text: [
-                  `Plan mode is off: the next step runs on executor "${value.executor}" (${value.target}, ${cadenceText}).`,
-                  `Carry out the plan below in order, verify as specified, and call \`${self.config.enterToolName}\` if a verification fails twice, assumptions break, work goes outside the plan, or \`[plan review due]\` is requested.`,
-                  `<plan>\n${args.plan}\n</plan>`,
+                  `Switched to EXECUTE on "${value.executor}" (${value.target}, ${cadenceText}).`,
+                  `Carry out the delegated brief below in order, verify as specified, and call \`${self.config.enterToolName}\` if a verification fails twice, assumptions break, work goes outside scope, or \`[plan review due]\` is requested.`,
+                  `<brief>\n${args.brief}\n</brief>`,
                 ].join('\n'),
               },
             ];
@@ -583,7 +587,7 @@ export class PlanExecuteController extends Service {
             result = exitPlanMode(
               current,
               {
-                plan: args?.plan,
+                plan: args?.brief,
                 executor: args?.executor,
                 reviewCadence: args?.review_cadence,
               },
@@ -619,12 +623,12 @@ export class PlanExecuteController extends Service {
         name: this.config.enterToolName,
         host: 'independent',
         description:
-          'Return control from EXECUTE or REVIEW mode back to the PLANNER model starting next step. Provide a factual status report or evidence-backed review findings.',
+          'Return control from EXECUTE or REVIEW phase back to the LEAD model starting next step. Provide a factual status report or evidence-backed review findings.',
         parameters: {
-          reason: {
+          report: {
             type: 'string',
             required: true,
-            description: 'Structured status report or review findings for the planner model.',
+            description: 'Structured status report (completed work, verification outputs, repeated failures, open decisions) or review findings.',
           },
         },
         output: {
@@ -641,9 +645,8 @@ export class PlanExecuteController extends Service {
             {
               type: 'text',
               text: [
-                `[plan review] Plan mode is on: the next step runs on the planning model (${value.target}).`,
-                `Editing tools are refused until \`${self.config.exitToolName}\` is called. Report received:`,
-                `<report>\n${args.reason}\n</report>`,
+                `[lead review] Switched back to LEAD (${value.target}). Report received:`,
+                `<report>\n${args.report}\n</report>`,
               ].join('\n'),
             },
           ],
@@ -654,7 +657,7 @@ export class PlanExecuteController extends Service {
             throw new ToolContextUnavailableError(`${self.config.enterToolName} requires a calling agent`);
           }
           const current = self.getState(agent.session.id);
-          const result = enterPlanMode(current, { reason: args?.reason }, self.config);
+          const result = enterPlanMode(current, { reason: args?.report }, self.config);
           if (!result.ok) {
             throw new ToolArgsError([result.error]);
           }
@@ -681,9 +684,9 @@ export class PlanExecuteController extends Service {
       this.ctx.inject(['commands'], (cmdCtx) => {
         cmdCtx.commands.register({
           name: cmdName,
-          description: 'Inspect or hot-switch Plan-Execute planner/executor/reviewer models and step cadence',
+          description: 'Inspect or hot-switch Plan-Execute lead/executor/reviewer models and step cadence',
           input: {
-            hint: '[status | models | planner <p>/<m> [effort] | executor [name] <p>/<m> [effort] | default <name> | reviewer <p>/<m>|off | cadence <n> | phase <plan|execute> | reset]',
+            hint: '[status | models | planner <p>/<m> [effort] | executor [name] <p>/<m> [effort] | default <name> | reviewer <p>/<m>|off | cadence <n> | phase <lead|execute> | reset]',
           },
           handler: (invocation) => handleSlashCommand(self, invocation),
         });

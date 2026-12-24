@@ -23,6 +23,7 @@ export interface PlanExecuteConfig {
   maxReviewSteps?: number;
   failureHandbackThreshold?: number;
   reviewOnUserMessage?: boolean;
+  blockWriteInLead?: boolean;
   writeTools?: readonly string[];
   exitToolName?: string;
   enterToolName?: string;

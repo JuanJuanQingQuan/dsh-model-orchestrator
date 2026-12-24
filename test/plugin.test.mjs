@@ -52,6 +52,9 @@ test('resolveConfig applies defaults and validates strictly', () => {
   assert.equal(BASE_CONFIG.maxReviewSteps, 8);
   assert.equal(BASE_CONFIG.failureHandbackThreshold, 2);
   assert.equal(BASE_CONFIG.reviewOnUserMessage, true);
+  assert.equal(BASE_CONFIG.blockWriteInLead, true);
+  assert.equal(BASE_CONFIG.exitToolName, 'handoff_to_execute');
+  assert.equal(BASE_CONFIG.enterToolName, 'handoff_to_lead');
   assert.equal(BASE_CONFIG.defaultExecutor, 'default');
   assert.equal(BASE_CONFIG.reviewer, null);
   assert.deepEqual(roleToSelection(BASE_CONFIG.planner), {
@@ -144,7 +147,7 @@ test('reviewer role enforces read-only gate, maxReviewSteps, and PlanHandback', 
   assert.equal(cap.action, 'latch_review_due');
   assert.equal(cap.state.reviewDueReason, 'review_step_cap');
   assert.match(evaluateToolGate(cap.state, 'read', MULTI_CONFIG, WRITE_TOOLS), /\[plan review due\]/);
-  assert.equal(evaluateToolGate(cap.state, 'enter_plan_mode', MULTI_CONFIG, WRITE_TOOLS), undefined);
+  assert.equal(evaluateToolGate(cap.state, 'handoff_to_lead', MULTI_CONFIG, WRITE_TOOLS), undefined);
 
   const hb = onAssistantStepCompleted(cap.state, { calledEnterPlan: false, calledExitPlan: false, calledRequestReview: false }, MULTI_CONFIG);
   assert.equal(hb.action, 'plan_handback');
@@ -154,17 +157,25 @@ test('reviewer role enforces read-only gate, maxReviewSteps, and PlanHandback', 
 
 test('plan_mode_gate enforces read-only in plan phase and full lock on reviewDue', () => {
   const s0 = createInitialState(BASE_CONFIG);
-  assert.match(evaluateToolGate(s0, 'edit', BASE_CONFIG, WRITE_TOOLS), /refused in PLAN mode/);
-  assert.match(evaluateToolGate(s0, 'write', BASE_CONFIG, WRITE_TOOLS), /refused in PLAN mode/);
+  assert.match(evaluateToolGate(s0, 'edit', BASE_CONFIG, WRITE_TOOLS), /LEAD phase/);
+  assert.match(evaluateToolGate(s0, 'write', BASE_CONFIG, WRITE_TOOLS), /LEAD phase/);
   assert.equal(evaluateToolGate(s0, 'read', BASE_CONFIG, WRITE_TOOLS), undefined);
+
+  // When blockWriteInLead=false, strong model may edit directly without forced handoff
+  const allowDirect = resolveConfig({
+    planner: { provider: 'p', model: 'm1' },
+    executor: { provider: 'p', model: 'm2' },
+    blockWriteInLead: false,
+  });
+  assert.equal(evaluateToolGate(s0, 'edit', allowDirect, WRITE_TOOLS), undefined);
 
   const exec = exitPlanMode(s0, { plan: 'Edit foo.js and run tests' }, BASE_CONFIG).state;
   assert.equal(evaluateToolGate(exec, 'edit', BASE_CONFIG, WRITE_TOOLS), undefined);
 
   const latched = latchReviewDue(exec, 'cadence_cap', '[plan review due]').state;
   assert.match(evaluateToolGate(latched, 'read', BASE_CONFIG, WRITE_TOOLS), /\[plan review due\]/);
-  assert.match(evaluateToolGate(latched, 'exit_plan_mode', BASE_CONFIG, WRITE_TOOLS), /\[plan review due\]/);
-  assert.equal(evaluateToolGate(latched, 'enter_plan_mode', BASE_CONFIG, WRITE_TOOLS), undefined);
+  assert.match(evaluateToolGate(latched, 'handoff_to_execute', BASE_CONFIG, WRITE_TOOLS), /\[plan review due\]/);
+  assert.equal(evaluateToolGate(latched, 'handoff_to_lead', BASE_CONFIG, WRITE_TOOLS), undefined);
 });
 
 test('exit_plan_mode rejects self-reset, rejects 0 override, and clamps review_cadence', () => {
