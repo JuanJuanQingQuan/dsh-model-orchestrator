@@ -1,6 +1,57 @@
+import type { ModelRoleConfig, ResolvedModelOrchestratorConfig } from './config.js';
+
+export type ModelOrchestratorPhase = 'plan' | 'execute' | 'review';
+
+export interface ModelOrchestratorState {
+  phase: ModelOrchestratorPhase;
+  activeExecutor: string | null;
+  execInvocations: number;
+  reviewInvocations: number;
+  reviewCadence: number;
+  reviewDue: boolean;
+  reviewDueReason: string | null;
+  consecutiveFailures: number;
+  switchCount: number;
+  lastReason: string | null;
+  lastHandoffAt: number | null;
+  pendingNotice: string | null;
+}
+
+export type ExitPlanResult =
+  | {
+      ok: true;
+      executorName: string;
+      targetRole: Readonly<ModelRoleConfig>;
+      state: ModelOrchestratorState;
+    }
+  | { ok: false; error: string; state: ModelOrchestratorState };
+
+export type RequestReviewResult =
+  | {
+      ok: true;
+      targetRole: Readonly<ModelRoleConfig>;
+      reviewSummary: string | null;
+      state: ModelOrchestratorState;
+    }
+  | { ok: false; error: string; state: ModelOrchestratorState };
+
+export type EnterPlanResult =
+  | {
+      ok: true;
+      targetRole: Readonly<ModelRoleConfig>;
+      state: ModelOrchestratorState;
+    }
+  | { ok: false; error: string; state: ModelOrchestratorState };
+
+export interface AssistantStepResult {
+  action: 'none' | 'counted' | 'latch_review_due' | 'plan_handback';
+  state: ModelOrchestratorState;
+  targetRole: Readonly<ModelRoleConfig> | null;
+}
+
 /**
- * Durable session event type appended on phase transitions and checkpoint latches.
- * Kept compact so resuming a long session replays quickly without bloating logs.
+ * Legacy durable session event type retained strictly for read-only replay of older transcripts.
+ * Active transitions are kept in memory rather than appended into DSH's strict core session log.
  */
 export const PLAN_EXECUTE_EVENT = 'model-orchestrator/state';
 
@@ -9,7 +60,7 @@ export const PLAN_EXECUTE_EVENT = 'model-orchestrator/state';
  * Every fresh session starts in `plan` (read-only) so the planner model investigates
  * root causes and locks down contracts before any mutating tool can run.
  */
-export function createInitialState(config) {
+export function createInitialState(config: ResolvedModelOrchestratorConfig): ModelOrchestratorState {
   return {
     phase: 'plan',
     activeExecutor: null,
@@ -31,7 +82,10 @@ export function createInitialState(config) {
  * Only operator config may set `0` to disable periodic checkpoints; model-supplied
  * overrides must be positive integers (`>= 1`) so the model cannot turn off supervision.
  */
-export function resolveCadence(requested, config) {
+export function resolveCadence(
+  requested: number | null | undefined,
+  config: ResolvedModelOrchestratorConfig,
+): number {
   if (requested === undefined || requested === null) {
     return config.reviewCadence;
   }
@@ -47,13 +101,16 @@ export function resolveCadence(requested, config) {
 /**
  * Resolve a requested executor role name from config.executors.
  */
-export function resolveExecutorName(requested, config) {
+export function resolveExecutorName(
+  requested: string | null | undefined,
+  config: ResolvedModelOrchestratorConfig,
+): string {
   if (requested === undefined || requested === null || requested === '') {
     return config.defaultExecutor;
   }
   if (typeof requested !== 'string' || !Object.hasOwn(config.executors, requested)) {
     throw new Error(
-      `Unknown executor "${requested}". Available executors: ${Object.keys(config.executors).join(', ')}`,
+      `Unknown executor "${String(requested)}". Available executors: ${Object.keys(config.executors).join(', ')}`,
     );
   }
   return requested;
@@ -64,7 +121,12 @@ export function resolveExecutorName(requested, config) {
  * Intentionally rejects calls while already in `execute` so the executor model
  * cannot reset `execInvocations` or bypass its own `review_cadence` ceiling.
  */
-export function exitPlanMode(state, { plan, executor, reviewCadence }, config, now = Date.now()) {
+export function exitPlanMode(
+  state: ModelOrchestratorState,
+  input: { plan?: unknown; executor?: string | null; reviewCadence?: number | null },
+  config: ResolvedModelOrchestratorConfig,
+  now = Date.now(),
+): ExitPlanResult {
   if (state.phase === 'execute') {
     return {
       ok: false,
@@ -72,12 +134,12 @@ export function exitPlanMode(state, { plan, executor, reviewCadence }, config, n
       state,
     };
   }
-  if (typeof plan !== 'string' || plan.trim() === '') {
+  if (typeof input.plan !== 'string' || input.plan.trim() === '') {
     return { ok: false, error: 'brief must be a non-empty string', state };
   }
-  const executorName = resolveExecutorName(executor, config);
-  const targetRole = config.executors[executorName];
-  const effectiveCadence = resolveCadence(reviewCadence, config);
+  const executorName = resolveExecutorName(input.executor, config);
+  const targetRole = config.executors[executorName]!;
+  const effectiveCadence = resolveCadence(input.reviewCadence, config);
   return {
     ok: true,
     executorName,
@@ -104,7 +166,12 @@ export function exitPlanMode(state, { plan, executor, reviewCadence }, config, n
  * Plan or Execute -> Review transition triggered by `request_review(scope, summary?)`.
  * Review phase is strictly read-only.
  */
-export function requestReview(state, { scope, summary }, config, now = Date.now()) {
+export function requestReview(
+  state: ModelOrchestratorState,
+  input: { scope?: unknown; summary?: unknown },
+  config: ResolvedModelOrchestratorConfig,
+  now = Date.now(),
+): RequestReviewResult {
   if (!config.reviewer) {
     return { ok: false, error: 'reviewer role is not configured', state };
   }
@@ -115,13 +182,13 @@ export function requestReview(state, { scope, summary }, config, now = Date.now(
       state,
     };
   }
-  if (typeof scope !== 'string' || scope.trim() === '') {
+  if (typeof input.scope !== 'string' || input.scope.trim() === '') {
     return { ok: false, error: 'scope must be a non-empty string', state };
   }
   return {
     ok: true,
     targetRole: config.reviewer,
-    reviewSummary: typeof summary === 'string' && summary.trim() ? summary.trim() : null,
+    reviewSummary: typeof input.summary === 'string' && input.summary.trim() ? input.summary.trim() : null,
     state: {
       ...state,
       phase: 'review',
@@ -140,9 +207,14 @@ export function requestReview(state, { scope, summary }, config, now = Date.now(
 }
 
 /**
- * Execute or Review -> Plan transition triggered by `return_to_lead(reason)`.
+ * Execute or Review -> Plan transition triggered by `return_to_lead(report)`.
  */
-export function enterPlanMode(state, { reason }, config, now = Date.now()) {
+export function enterPlanMode(
+  state: ModelOrchestratorState,
+  input: { reason?: unknown },
+  config: ResolvedModelOrchestratorConfig,
+  now = Date.now(),
+): EnterPlanResult {
   if (state.phase === 'plan') {
     return {
       ok: false,
@@ -150,7 +222,7 @@ export function enterPlanMode(state, { reason }, config, now = Date.now()) {
       state,
     };
   }
-  if (typeof reason !== 'string' || reason.trim() === '') {
+  if (typeof input.reason !== 'string' || input.reason.trim() === '') {
     return { ok: false, error: 'report must be a non-empty status report string', state };
   }
   return {
@@ -180,7 +252,11 @@ export function enterPlanMode(state, { reason }, config, now = Date.now()) {
  * resumes. If that turn produces plain text instead, `onAssistantStepCompleted` triggers
  * Stage-2 `PlanHandback` to forcibly switch control back to `planner`.
  */
-export function latchReviewDue(state, reason, noticeText) {
+export function latchReviewDue(
+  state: ModelOrchestratorState,
+  reason: string,
+  noticeText: string,
+): { latched: boolean; state: ModelOrchestratorState } {
   if (state.phase === 'plan' || state.reviewDue) {
     return { latched: false, state };
   }
@@ -202,8 +278,18 @@ export function latchReviewDue(state, reason, noticeText) {
  * and the active model emitted plain text instead of calling `return_to_lead`,
  * triggers `PlanHandback` to forcibly switch control back to `planner`.
  */
-export function onAssistantStepCompleted(state, { calledEnterPlan, calledExitPlan, calledRequestReview }, config, now = Date.now()) {
-  if (state.phase === 'plan' || calledEnterPlan || calledExitPlan || calledRequestReview) {
+export function onAssistantStepCompleted(
+  state: ModelOrchestratorState,
+  calls: { calledEnterPlan: boolean; calledExitPlan: boolean; calledRequestReview: boolean },
+  config: ResolvedModelOrchestratorConfig,
+  now = Date.now(),
+): AssistantStepResult {
+  if (
+    state.phase === 'plan' ||
+    calls.calledEnterPlan ||
+    calls.calledExitPlan ||
+    calls.calledRequestReview
+  ) {
     return { action: 'none', state, targetRole: null };
   }
 
@@ -235,7 +321,7 @@ export function onAssistantStepCompleted(state, { calledEnterPlan, calledExitPla
 
   if (state.phase === 'execute') {
     const nextCount = state.execInvocations + 1;
-    const progressed = { ...state, execInvocations: nextCount };
+    const progressed: ModelOrchestratorState = { ...state, execInvocations: nextCount };
     if (progressed.reviewCadence > 0 && nextCount >= progressed.reviewCadence) {
       const notice =
         `[plan review due] ${nextCount} invocations of the execution model have run ` +
@@ -250,7 +336,7 @@ export function onAssistantStepCompleted(state, { calledEnterPlan, calledExitPla
 
   // review phase step counting
   const nextCount = state.reviewInvocations + 1;
-  const progressed = { ...state, reviewInvocations: nextCount };
+  const progressed: ModelOrchestratorState = { ...state, reviewInvocations: nextCount };
   if (config.maxReviewSteps > 0 && nextCount >= config.maxReviewSteps) {
     const notice =
       `[plan review due] ${nextCount} invocations of the reviewer model have run ` +
@@ -267,24 +353,28 @@ export function onAssistantStepCompleted(state, { calledEnterPlan, calledExitPla
  * Gate denials and handoff tools are ignored so a blocked probe or invalid handoff
  * argument never inflates `consecutiveFailures` prematurely.
  */
-export function onToolOutcome(state, { toolName, isError, isGateDenial }, config) {
+export function onToolOutcome(
+  state: ModelOrchestratorState,
+  outcome: { toolName: string; isError: boolean; isGateDenial: boolean },
+  config: ResolvedModelOrchestratorConfig,
+): { latched: boolean; state: ModelOrchestratorState } {
   if (
     state.phase !== 'execute' ||
-    isGateDenial ||
-    toolName === config.enterToolName ||
-    toolName === config.exitToolName ||
-    toolName === config.reviewToolName
+    outcome.isGateDenial ||
+    outcome.toolName === config.enterToolName ||
+    outcome.toolName === config.exitToolName ||
+    outcome.toolName === config.reviewToolName
   ) {
     return { latched: false, state };
   }
 
-  if (!isError) {
+  if (!outcome.isError) {
     if (state.consecutiveFailures === 0) return { latched: false, state };
     return { latched: false, state: { ...state, consecutiveFailures: 0 } };
   }
 
   const failures = state.consecutiveFailures + 1;
-  const updated = { ...state, consecutiveFailures: failures };
+  const updated: ModelOrchestratorState = { ...state, consecutiveFailures: failures };
   if (config.failureHandbackThreshold > 0 && failures >= config.failureHandbackThreshold) {
     const notice =
       `[plan review due] ${failures} consecutive tool failures occurred in execute phase ` +
@@ -299,7 +389,12 @@ export function onToolOutcome(state, { toolName, isError, isGateDenial }, config
  * Check `plan_mode_gate` for a proposed tool call.
  * Returns a model-facing denial string or undefined if allowed.
  */
-export function evaluateToolGate(state, toolName, config, writeToolSet) {
+export function evaluateToolGate(
+  state: ModelOrchestratorState,
+  toolName: string,
+  config: ResolvedModelOrchestratorConfig,
+  writeToolSet: ReadonlySet<string>,
+): string | undefined {
   // reviewDue latched in execute or review: refuse every tool except return_to_lead.
   if (state.phase !== 'plan' && state.reviewDue) {
     if (toolName !== config.enterToolName) {
@@ -335,12 +430,14 @@ export function evaluateToolGate(state, toolName, config, writeToolSet) {
   return undefined;
 }
 
-export function consumePendingNotice(state) {
+export function consumePendingNotice(
+  state: ModelOrchestratorState,
+): { notice: string | null; state: ModelOrchestratorState } {
   if (!state.pendingNotice) return { notice: null, state };
   return { notice: state.pendingNotice, state: { ...state, pendingNotice: null } };
 }
 
-export function toEventPayload(state) {
+export function toEventPayload(state: ModelOrchestratorState): Omit<ModelOrchestratorState, 'lastHandoffAt' | 'pendingNotice'> {
   return {
     phase: state.phase,
     activeExecutor: state.activeExecutor,
@@ -355,12 +452,17 @@ export function toEventPayload(state) {
   };
 }
 
-export function replayStateFromEvents(events, config) {
+export function replayStateFromEvents(
+  events: unknown,
+  config: ResolvedModelOrchestratorConfig,
+): ModelOrchestratorState {
   let state = createInitialState(config);
   if (!Array.isArray(events)) return state;
-  for (const event of events) {
-    if (!event || event.type !== PLAN_EXECUTE_EVENT) continue;
-    const p = event.payload ?? event.data ?? event;
+  for (const rawEvent of events) {
+    if (!rawEvent || typeof rawEvent !== 'object') continue;
+    const event = rawEvent as Record<string, unknown>;
+    if (event.type !== PLAN_EXECUTE_EVENT) continue;
+    const p = (event.payload ?? event.data ?? event) as Record<string, unknown>;
     if (!p || (p.phase !== 'plan' && p.phase !== 'execute' && p.phase !== 'review')) continue;
     const activeExecutor =
       typeof p.activeExecutor === 'string' && Object.hasOwn(config.executors, p.activeExecutor)
@@ -370,17 +472,30 @@ export function replayStateFromEvents(events, config) {
       ...state,
       phase: p.phase,
       activeExecutor,
-      execInvocations: Number.isInteger(p.execInvocations) && p.execInvocations >= 0 ? p.execInvocations : 0,
-      reviewInvocations: Number.isInteger(p.reviewInvocations) && p.reviewInvocations >= 0 ? p.reviewInvocations : 0,
+      execInvocations:
+        typeof p.execInvocations === 'number' && Number.isInteger(p.execInvocations) && p.execInvocations >= 0
+          ? p.execInvocations
+          : 0,
+      reviewInvocations:
+        typeof p.reviewInvocations === 'number' && Number.isInteger(p.reviewInvocations) && p.reviewInvocations >= 0
+          ? p.reviewInvocations
+          : 0,
       reviewCadence:
-        Number.isInteger(p.reviewCadence) && p.reviewCadence >= 0
+        typeof p.reviewCadence === 'number' && Number.isInteger(p.reviewCadence) && p.reviewCadence >= 0
           ? Math.min(p.reviewCadence, config.maxAllowedReviewCadence)
           : config.reviewCadence,
       reviewDue: Boolean(p.reviewDue),
       reviewDueReason: typeof p.reviewDueReason === 'string' ? p.reviewDueReason : null,
       consecutiveFailures:
-        Number.isInteger(p.consecutiveFailures) && p.consecutiveFailures >= 0 ? p.consecutiveFailures : 0,
-      switchCount: Number.isInteger(p.switchCount) && p.switchCount >= 0 ? p.switchCount : state.switchCount,
+        typeof p.consecutiveFailures === 'number' &&
+        Number.isInteger(p.consecutiveFailures) &&
+        p.consecutiveFailures >= 0
+          ? p.consecutiveFailures
+          : 0,
+      switchCount:
+        typeof p.switchCount === 'number' && Number.isInteger(p.switchCount) && p.switchCount >= 0
+          ? p.switchCount
+          : state.switchCount,
       lastReason: typeof p.lastReason === 'string' ? p.lastReason : null,
     };
   }

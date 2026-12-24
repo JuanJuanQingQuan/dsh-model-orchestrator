@@ -1,21 +1,22 @@
-import { Service } from '@deepseek-ai/cordis';
+import { Service, type ContextLike } from '@deepseek-ai/cordis';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { ToolArgsError, ToolContextUnavailableError, defineTool } from '@deepseek-ai/dsh-tools';
 import {
-  DEFAULT_WRITE_TOOLS,
   applyConfigOverrides,
   formatRole,
   resolveConfig,
-  resolveRole,
   roleToSelection,
+  type ModelOrchestratorConfig,
+  type ModelRoleConfig,
+  type ResolvedModelOrchestratorConfig,
+  type RoleOverridePatch,
 } from './config.js';
 import {
-  formatStatusReport,
   handleSlashCommand,
   loadOverridesFile,
-  parseRoleSpec,
   removeOverridesFile,
   saveOverridesFile,
+  type AgentLike,
 } from './commands.js';
 import {
   PLAN_EXECUTE_EVENT,
@@ -30,7 +31,7 @@ import {
   replayStateFromEvents,
   requestReview,
   resolveExecutorName,
-  toEventPayload,
+  type ModelOrchestratorState,
 } from './state.js';
 import { appendTrace, extractUsage } from './trace.js';
 
@@ -41,6 +42,11 @@ export {
   applyConfigOverrides,
   roleToSelection,
   formatRole,
+  type ModelRoleConfig,
+  type ModelOrchestratorConfig,
+  type ResolvedModelOrchestratorConfig,
+  type RoleOverridePatch,
+  type ModelSelection,
 } from './config.js';
 export {
   parseRoleSpec,
@@ -49,6 +55,9 @@ export {
   loadOverridesFile,
   saveOverridesFile,
   removeOverridesFile,
+  type AgentLike,
+  type CommandControllerSurface,
+  type SlashCommandResult,
 } from './commands.js';
 export {
   PLAN_EXECUTE_EVENT,
@@ -62,10 +71,13 @@ export {
   evaluateToolGate,
   consumePendingNotice,
   replayStateFromEvents,
+  toEventPayload,
+  type ModelOrchestratorPhase,
+  type ModelOrchestratorState,
 } from './state.js';
-export { appendTrace, extractUsage } from './trace.js';
+export { appendTrace, extractUsage, type NormalizedUsage } from './trace.js';
 
-function makeNoticeMessage(text) {
+function makeNoticeMessage(text: string): unknown {
   return createUserMessage({
     content: [{ type: 'text', text }],
     source: {
@@ -80,7 +92,7 @@ function makeNoticeMessage(text) {
  * Extract the frozen AssistantMessage from a `session/event` payload.
  * DSH 0.3.x nests it under `event.data.message`; `event.message` is retained as a fallback for mocks.
  */
-function getEventMessage(event) {
+function getEventMessage(event: Record<string, any> | null | undefined): Record<string, any> | null {
   return event?.data?.message ?? event?.message ?? null;
 }
 
@@ -89,7 +101,10 @@ function getEventMessage(event) {
  * Because `assistant/message` fires before its tool calls execute, skipping step-cap
  * increments here prevents a race where `step_cap` flips the phase before the tool runs.
  */
-function inspectHandoffCalls(event, config) {
+function inspectHandoffCalls(
+  event: Record<string, any> | null | undefined,
+  config: ResolvedModelOrchestratorConfig,
+): { calledEnterPlan: boolean; calledExitPlan: boolean; calledRequestReview: boolean } {
   const msg = getEventMessage(event);
   const content = msg?.content ?? event?.content;
   if (!Array.isArray(content)) {
@@ -107,15 +122,15 @@ function inspectHandoffCalls(event, config) {
   return { calledEnterPlan, calledExitPlan, calledRequestReview };
 }
 
-function isUserInterruptMessage(msg) {
+function isUserInterruptMessage(msg: any): boolean {
   const kind = msg?.source?.kind;
   return kind === 'user' || kind === undefined;
 }
 
-function describeExecutors(config) {
+function describeExecutors(config: ResolvedModelOrchestratorConfig): string {
   const entries = Object.entries(config.executors);
   if (entries.length === 1) {
-    return formatRole(entries[0][1]);
+    return formatRole(entries[0]![1]);
   }
   return entries
     .map(([name, role]) => {
@@ -132,7 +147,7 @@ function describeExecutors(config) {
  * All dynamic state transitions and checkpoint notices flow exclusively through append-only tool results
  * and `agent/pre-step` trailing notice messages.
  */
-export function renderPolicyText(config) {
+export function renderPolicyText(config: ResolvedModelOrchestratorConfig): string {
   const plannerDesc = formatRole(config.planner);
   const execDesc = describeExecutors(config);
   const execHint = Object.keys(config.executors).length > 1
@@ -161,14 +176,23 @@ export function renderPolicyText(config) {
  * Cordis host service wiring the pure Model Orchestrator state machine into DSH 0.3.x:
  * - `ctx.tools.register` for static handoff tools (`delegate_execution`, `return_to_lead`, optional `request_review`);
  * - `ctx.tools.guard` for hard read-only and `reviewDue` enforcement;
- * - `ctx.systemPrompt.section` for compact per-phase role guidance;
+ * - `ctx.systemPrompt.section` for static role/policy guidance (prefix-cache safe);
  * - `ctx.commands.register` (optional) for zero-token `/orch` runtime model switching;
  * - `agent/*`, `tools/result`, and `session/event` listeners for lifecycle, failure tracking, and `PlanHandback`.
  */
 export class ModelOrchestratorController extends Service {
   static inject = ['tools', 'systemPrompt', 'agents'];
 
-  constructor(ctx, rawConfig) {
+  declare public ctx: ContextLike;
+  public readonly baseConfig: ResolvedModelOrchestratorConfig;
+  public readonly overridesFilePath: string | null;
+  public overrides: RoleOverridePatch;
+  public config: ResolvedModelOrchestratorConfig;
+  private writeToolSet: Set<string>;
+  private readonly states: Map<string, ModelOrchestratorState>;
+  private reviewToolDispose: (() => void) | null;
+
+  constructor(ctx: ContextLike, rawConfig: ModelOrchestratorConfig) {
     super(ctx, 'modelOrchestrator');
     this.baseConfig = resolveConfig(rawConfig);
     this.overridesFilePath = this.baseConfig.overridesPath === undefined
@@ -177,17 +201,15 @@ export class ModelOrchestratorController extends Service {
     this.overrides = loadOverridesFile(this.overridesFilePath, ctx.logger) ?? {};
     this.config = applyConfigOverrides(this.baseConfig, this.overrides);
     this.writeToolSet = new Set(this.config.writeTools);
-    /** @type {Map<string, ReturnType<typeof createInitialState>>} */
     this.states = new Map();
-    this.appendWarned = false;
     this.reviewToolDispose = null;
   }
 
-  getConfig() {
+  getConfig(): ResolvedModelOrchestratorConfig {
     return this.config;
   }
 
-  getState(sessionId) {
+  getState(sessionId: string): ModelOrchestratorState {
     let state = this.states.get(sessionId);
     if (!state) {
       state = createInitialState(this.config);
@@ -196,7 +218,7 @@ export class ModelOrchestratorController extends Service {
     return state;
   }
 
-  setState(session, nextState, persist = true) {
+  setState(session: { id: string }, nextState: ModelOrchestratorState, persist = true): void {
     this.states.set(session.id, nextState);
     // Do NOT append unknown custom events into DSH's strict core session log:
     // DSH refuses to reload logs containing unknown event types unless stamped `ignorable: true`,
@@ -205,7 +227,7 @@ export class ModelOrchestratorController extends Service {
     void persist;
   }
 
-  roleForState(state) {
+  roleForState(state: ModelOrchestratorState): Readonly<ModelRoleConfig> {
     if (state.phase === 'execute') {
       const name = state.activeExecutor ?? this.config.defaultExecutor;
       return this.config.executors[name] ?? this.config.executor;
@@ -216,11 +238,11 @@ export class ModelOrchestratorController extends Service {
     return this.config.planner;
   }
 
-  syncReviewToolRegistration() {
+  syncReviewToolRegistration(): void {
     if (this.config.reviewer && !this.reviewToolDispose) {
       const self = this;
       this.reviewToolDispose = this.ctx.tools.register(
-        defineTool({
+        defineTool<{ scope: string; summary?: string }, { phase: string; target: string; maxReviewSteps: number; switchCount: number }>({
           name: this.config.reviewToolName,
           host: 'independent',
           description:
@@ -297,8 +319,11 @@ export class ModelOrchestratorController extends Service {
    * Validates before committing, persists to `overridesFilePath` (unless `persist: false`),
    * and updates the active agent's selected model if its current phase uses the modified role.
    */
-  async updateRoles(patch, { agent = null, persist = true } = {}) {
-    const mergedOverrides = {
+  async updateRoles(
+    patch: RoleOverridePatch,
+    { agent = null, persist = true }: { agent?: AgentLike | null; persist?: boolean } = {},
+  ): Promise<ResolvedModelOrchestratorConfig> {
+    const mergedOverrides: RoleOverridePatch = {
       ...this.overrides,
       ...patch,
       ...(patch.executors
@@ -336,7 +361,9 @@ export class ModelOrchestratorController extends Service {
   /**
    * Clear all runtime overrides and restore initial YAML config.
    */
-  async resetRoles({ agent = null, persist = true } = {}) {
+  async resetRoles(
+    { agent = null, persist = true }: { agent?: AgentLike | null; persist?: boolean } = {},
+  ): Promise<ResolvedModelOrchestratorConfig> {
     this.overrides = {};
     this.config = this.baseConfig;
     this.writeToolSet = new Set(this.config.writeTools);
@@ -346,7 +373,7 @@ export class ModelOrchestratorController extends Service {
     }
     if (agent?.session?.id) {
       const st = this.getState(agent.session.id);
-      let safeState = st.phase === 'review' && !this.config.reviewer
+      let safeState: ModelOrchestratorState = st.phase === 'review' && !this.config.reviewer
         ? { ...st, phase: 'plan', reviewInvocations: 0, reviewDue: false, reviewDueReason: null }
         : { ...st, reviewCadence: this.config.reviewCadence };
       // Clear runtime-only executor names that disappeared after resetting to base YAML config.
@@ -368,10 +395,14 @@ export class ModelOrchestratorController extends Service {
   /**
    * Manually switch an active session's phase via `/orch phase <plan|execute> [executor]`.
    */
-  switchSessionPhase(agent, targetPhase, executorArg) {
+  switchSessionPhase(
+    agent: AgentLike,
+    targetPhase: 'plan' | 'execute',
+    executorArg?: string,
+  ): Readonly<ModelRoleConfig> {
     const current = this.getState(agent.session.id);
     if (targetPhase === 'plan') {
-      const next = {
+      const next: ModelOrchestratorState = {
         ...current,
         phase: 'plan',
         activeExecutor: null,
@@ -392,8 +423,8 @@ export class ModelOrchestratorController extends Service {
     }
 
     const execName = resolveExecutorName(executorArg, this.config);
-    const role = this.config.executors[execName];
-    const next = {
+    const role = this.config.executors[execName]!;
+    const next: ModelOrchestratorState = {
       ...current,
       phase: 'execute',
       activeExecutor: execName,
@@ -415,10 +446,10 @@ export class ModelOrchestratorController extends Service {
     return role;
   }
 
-  initAgent(agent) {
+  initAgent(agent: AgentLike): void {
     const session = agent.session;
     const events = Array.isArray(session.events) ? session.events : null;
-    const hasHistory = Array.isArray(events) && events.some((e) => e?.type === PLAN_EXECUTE_EVENT);
+    const hasHistory = Array.isArray(events) && events.some((e) => (e as { type?: string } | null)?.type === PLAN_EXECUTE_EVENT);
     const replayed = hasHistory
       ? replayStateFromEvents(events, this.config)
       : createInitialState(this.config);
@@ -433,7 +464,12 @@ export class ModelOrchestratorController extends Service {
     });
   }
 
-  writeTrace(sessionId, eventName, state, extra = {}) {
+  writeTrace(
+    sessionId: string,
+    eventName: string,
+    state: ModelOrchestratorState,
+    extra: Record<string, unknown> = {},
+  ): void {
     if (!this.config.tracePath) return;
     appendTrace(this.config.tracePath, {
       sessionId,
@@ -452,9 +488,9 @@ export class ModelOrchestratorController extends Service {
     });
   }
 
-  registerGate() {
+  registerGate(): void {
     const self = this;
-    const guard = (execution) => {
+    const guard = (execution: { name: string; agent?: { session?: { id?: string } } }) => {
       const sessionId = execution?.agent?.session?.id;
       if (!sessionId) return undefined;
       const state = self.getState(sessionId);
@@ -481,7 +517,7 @@ export class ModelOrchestratorController extends Service {
     }
   }
 
-  registerTools() {
+  registerTools(): void {
     const self = this;
     // Keep parameter schema static (`type: 'string'` without a fixed enum) so runtime `/orch executor`
     // additions never invalidate prompt-cache tool schemas.
@@ -489,11 +525,13 @@ export class ModelOrchestratorController extends Service {
       brief: {
         type: 'string',
         required: true,
-        description: 'Execution brief containing concrete core code snippets/pseudocode, exact target files, contracts, verification commands, and stop conditions (NOT just a high-level prose outline).',
+        description:
+          'Execution brief containing concrete core code snippets/pseudocode, exact target files, contracts, verification commands, and stop conditions (NOT just a high-level prose outline).',
       },
       executor: {
         type: 'string',
-        description: 'Optional named executor role to run this delegated work (omit to use defaultExecutor; available names are listed in the system policy).',
+        description:
+          'Optional named executor role to run this delegated work (omit to use defaultExecutor; available names are listed in the system policy).',
       },
       review_cadence: {
         type: 'integer',
@@ -502,7 +540,10 @@ export class ModelOrchestratorController extends Service {
     };
 
     this.ctx.tools.register(
-      defineTool({
+      defineTool<
+        { brief: string; executor?: string; review_cadence?: number },
+        { phase: string; executor: string; target: string; reviewCadence: number; switchCount: number }
+      >({
         name: this.config.exitToolName,
         host: 'independent',
         description:
@@ -554,7 +595,7 @@ export class ModelOrchestratorController extends Service {
               self.config,
             );
           } catch (err) {
-            throw new ToolArgsError([err?.message ?? String(err)]);
+            throw new ToolArgsError([err instanceof Error ? err.message : String(err)]);
           }
           if (!result.ok) {
             throw new ToolArgsError([result.error]);
@@ -579,7 +620,7 @@ export class ModelOrchestratorController extends Service {
     this.syncReviewToolRegistration();
 
     this.ctx.tools.register(
-      defineTool({
+      defineTool<{ report: string }, { phase: string; target: string; switchCount: number }>({
         name: this.config.enterToolName,
         host: 'independent',
         description:
@@ -588,7 +629,8 @@ export class ModelOrchestratorController extends Service {
           report: {
             type: 'string',
             required: true,
-            description: 'Structured status report (completed work, verification outputs, repeated failures, open decisions) or review findings.',
+            description:
+              'Structured status report (completed work, verification outputs, repeated failures, open decisions) or review findings.',
           },
         },
         output: {
@@ -636,7 +678,7 @@ export class ModelOrchestratorController extends Service {
     );
   }
 
-  registerSlashCommand() {
+  registerSlashCommand(): void {
     if (!this.config.commandName) return;
     const self = this;
     const cmdName = this.config.commandName;
@@ -648,13 +690,14 @@ export class ModelOrchestratorController extends Service {
           input: {
             hint: '[status | models | planner <p>/<m> [effort] | executor [name] <p>/<m> [effort] | default <name> | reviewer <p>/<m>|off | cadence <n> | phase <lead|execute> | reset]',
           },
-          handler: (invocation) => handleSlashCommand(self, invocation),
+          handler: (invocation: { agent?: AgentLike | null; rawInput?: string }) =>
+            handleSlashCommand(self, invocation),
         });
       });
     }
   }
 
-  async [Service.init]() {
+  async [Service.init](): Promise<void> {
     const ctx = this.ctx;
 
     if (this.config.injectGuidance) {
@@ -676,15 +719,15 @@ export class ModelOrchestratorController extends Service {
     this.registerGate();
     this.registerSlashCommand();
 
-    ctx.on('agent/created', ({ agent }) => {
+    ctx.on('agent/created', ({ agent }: { agent: AgentLike }) => {
       this.initAgent(agent);
     });
 
-    ctx.on('agent/disposed', ({ agent }) => {
+    ctx.on('agent/disposed', ({ agent }: { agent: AgentLike }) => {
       this.states.delete(agent.session.id);
     });
 
-    ctx.on('agent/pre-step', async ({ agent, messages, signal }, next) => {
+    ctx.on('agent/pre-step', async ({ agent, messages, signal }: any, next: () => Promise<any>) => {
       const decision = await next();
       if (decision.kind === 'reject' || signal?.aborted) return decision;
 
@@ -717,7 +760,7 @@ export class ModelOrchestratorController extends Service {
       };
     });
 
-    ctx.on('tools/result', (exec, result) => {
+    ctx.on('tools/result', (exec: any, result: any) => {
       const sessionId = exec?.agent?.session?.id;
       if (!sessionId) return;
       const current = this.getState(sessionId);
@@ -743,7 +786,7 @@ export class ModelOrchestratorController extends Service {
       }
     });
 
-    ctx.on('session/event', (session, event) => {
+    ctx.on('session/event', (session: { id: string }, event: any) => {
       if (!event || event.type !== 'assistant/message') return;
       const current = this.getState(session.id);
       const msg = getEventMessage(event);
@@ -753,7 +796,7 @@ export class ModelOrchestratorController extends Service {
       const calls = inspectHandoffCalls(event, this.config);
 
       const stepOutcome = onAssistantStepCompleted(current, calls, this.config);
-      if (stepOutcome.action === 'plan_handback') {
+      if (stepOutcome.action === 'plan_handback' && stepOutcome.targetRole) {
         const agent = ctx.agents?.get?.(session.id);
         this.setState(session, stepOutcome.state);
         if (agent) {

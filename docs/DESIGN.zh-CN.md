@@ -31,18 +31,18 @@
 
 ### 把难度聚到前半段，在同一条轨迹上接力
 
-1. **只读前置定方案（`plan` 阶段）**：新会话默认绑定 `planner` 强模型并锁死写文件工具。强模型只能读源码、查上下文，摸清根因后调用 `delegate_execution`，把目标文件、关键代码片段、验收命令和止损条件（`Re-plan if`）一次性装进 `<plan>` 交棒。
+1. **只读前置定方案（`plan` 阶段）**：新会话默认绑定 `planner` 强模型；开启 `blockWriteInLead`（默认 `true`）时会锁死写文件工具。强模型只能读源码、查上下文，摸清根因后调用 `delegate_execution`，把目标文件、关键代码片段、验收命令和止损条件（`Re-plan if`）一次性装进 `<brief>` 交棒。
 2. **同轨迹切模型干体力活（`execute` 阶段）**：`delegate_execution` 解开写文件限制，同时调用 DSH 原生 `agent.model.select()`，把下一 `Step` 切到指定的 `executor` 模型。两边共用同一份 DSH 会话日志，执行模型直接看到强模型刚读过的所有文件和工具结果，零摘要折损。
 3. **可选的只读独立终审（`review` 阶段）**：配置了 `reviewer` 角色时，可调用 `request_review` 切入受 `maxReviewSteps` 约束的只读审查阶段，专门核对跨文件契约、并发竞态、异常处理与安全边界。
 
 ```text
-          delegate_execution(plan, executor?, review_cadence?)
+          delegate_execution(brief, executor?, review_cadence?)
   ┌──────┐ ──────────────────────────────────────────────► ┌─────────┐
   │ PLAN │                                                 │ EXECUTE │
   │(只读)│ ◄────────────────────────────────────────────── │ (可读写)│
-  └──┬───┘      return_to_lead(reason) / PlanHandback     └────┬────┘
+  └──┬───┘      return_to_lead(report) / PlanHandback     └────┬────┘
      │ ▲                                                        │
-     │ │  return_to_lead(reason)                               │
+     │ │  return_to_lead(report)                                │
      │ │  或 PlanHandback                                       │
      ▼ │                                                        │
   ┌────────┐ ◄──────────────────────────────────────────────────┘
@@ -55,7 +55,7 @@
 
 使用时只管按平时习惯提业务需求（比如「修好 `retry_budget.py` 的边界 bug 并跑通单测」），不用在提问里提模式名、模型名或交接工具。切换动作由插件内部的运行时机制闭环触发：
 
-- **动态阶段提示（`model-orchestrator:policy`）**：通过 `ctx.systemPrompt.section()` 按当前状态告知模型所处阶段、剩余步数预算和可切换的目标角色。
+- **静态系统提示词（`model-orchestrator:policy`）**：通过 `ctx.systemPrompt.section()` 注册严格静态的角色与分工策略（不随 `phase`、步数或 `reviewDue` 变化），确保切换阶段时不破坏前缀 KV Cache；动态阶段变更与复查提醒仅通过只追加的 tool result 与 `agent/pre-step` 尾部 notice 消息传递。
 - **工具硬门控（`ctx.tools.guard()`）**：
   - `plan` 与 `review` 阶段直接拦截写文件工具（默认含 `write`、`edit`、`apply_patch`、`str_replace_editor`、`Write`、`Edit`、`MultiEdit`，支持经 `writeTools` 自定义）。强模型就算想顺手直接改代码也会被拦回，只能走 `delegate_execution` 交棒。
   - `execute` 或 `review` 阶段一旦锁存 `reviewDue`，除 `return_to_lead` 外的**全部工具**都会被拒绝，逼当前模型先交出一份包含已完成项、测试结果和卡点的状态报告。
@@ -94,7 +94,7 @@ dsh plugin --profile web add /absolute/path/to/dsh-model-orchestrator
 DSH 启动时会自动加载 `$DSH_HOME/cordis.patch.yml`（即 `~/.dsh/cordis.patch.yml`，对所有 profile 生效；只想对 Web 生效则写进 `~/.dsh/profiles/web/cordis.patch.yml`）。先在 Web 界面 `Settings -> Models`（或直接在 `cordis.patch.yml`）配好模型，再补上 `model-orchestrator`：
 
 ```yaml
-# 保留默认 delegate_execution 工具名时，需关掉内置 plan-mode 避免重名冲突
+# 可选关掉内置 plan-mode（其工具为 exit_plan_mode，与 delegate_execution 不重名），避免两套规划流程并存
 - id: plan-mode
   disabled: true
 
@@ -157,7 +157,7 @@ dsh headless --permission-mode workspace-write --approval-policy never "修复�
 - `/orch planner <provider>/<model> [effort]`：热切换规划模型（当前若处于 `plan` 阶段立即生效）；
 - `/orch executor [档位名] <provider>/<model> [effort]` 与 `/orch default <档位名>`：修改默认执行模型，或新增、切换命名执行档位；
 - `/orch reviewer <provider>/<model> [effort] | off`：随时开启、更换或关闭只读审查角色；
-- `/orch cadence <步数>` / `/orch phase <plan|execute>` / `/orch reset`：调整周期复查步数、手动翻转当前会话阶段，或清空持久化覆盖项恢复 YAML 初始配置。
+- `/orch cadence <步数>` / `/orch phase <lead|plan|execute> [档位名]` / `/orch reset`：调整周期复查步数、手动翻转当前会话阶段，或清空持久化覆盖项恢复 YAML 初始配置。
 
 其他插件也可通过 `await ctx.modelOrchestrator.updateRoles(patch, { agent })` 编程修改角色绑定。
 

@@ -37,6 +37,7 @@
         maxReviewSteps: 8                  # Step cap for review phase; set 0 to disable
         failureHandbackThreshold: 2        # Latch reviewDue after 2 consecutive tool failures; 0 disables
         reviewOnUserMessage: true          # Latch reviewDue if user sends new input during execute phase
+        blockWriteInLead: true             # Block mutating tools in plan (lead) phase; review is always read-only
         initSessionWithPlanner: true
         injectGuidance: true
         tracePath: ~/.dsh/orchestrator-trace.jsonl

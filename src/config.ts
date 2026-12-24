@@ -1,12 +1,87 @@
 import os from 'node:os';
 import path from 'node:path';
 
+export interface ModelRoleConfig {
+  provider: string;
+  model: string;
+  reasoningEffort?: string;
+  description?: string;
+}
+
+export interface ModelOrchestratorConfig {
+  planner: ModelRoleConfig;
+  /** Single executor shorthand (mutually exclusive with `executors`). */
+  executor?: ModelRoleConfig;
+  /** Named executor roles selectable by `delegate_execution(brief, executor?)`. */
+  executors?: Record<string, ModelRoleConfig>;
+  /** Default executor key when `executors` is specified. */
+  defaultExecutor?: string;
+  /** Optional read-only reviewer role (enables `request_review` tool). */
+  reviewer?: ModelRoleConfig | null;
+  reviewCadence?: number;
+  maxAllowedReviewCadence?: number;
+  maxReviewSteps?: number;
+  failureHandbackThreshold?: number;
+  reviewOnUserMessage?: boolean;
+  blockWriteInLead?: boolean;
+  writeTools?: readonly string[];
+  exitToolName?: string;
+  enterToolName?: string;
+  reviewToolName?: string;
+  /** Slash command name registered on `ctx.commands` (default `'orch'`; `false` disables). */
+  commandName?: string | false | null;
+  /** JSON file persisting `/orch` runtime overrides (default `$DSH_HOME/orchestrator-overrides.json`; `false` disables). */
+  overridesPath?: string | false | null;
+  initSessionWithPlanner?: boolean;
+  injectGuidance?: boolean;
+  tracePath?: string | null;
+}
+
+export interface ResolvedModelOrchestratorConfig {
+  readonly planner: Readonly<ModelRoleConfig>;
+  readonly executor: Readonly<ModelRoleConfig>;
+  readonly executors: Readonly<Record<string, Readonly<ModelRoleConfig>>>;
+  readonly defaultExecutor: string;
+  readonly reviewer: Readonly<ModelRoleConfig> | null;
+  readonly reviewCadence: number;
+  readonly maxAllowedReviewCadence: number;
+  readonly maxReviewSteps: number;
+  readonly failureHandbackThreshold: number;
+  readonly reviewOnUserMessage: boolean;
+  readonly blockWriteInLead: boolean;
+  readonly writeTools: readonly string[];
+  readonly exitToolName: string;
+  readonly enterToolName: string;
+  readonly reviewToolName: string;
+  readonly commandName: string | null;
+  readonly overridesPath: string | null | undefined;
+  readonly initSessionWithPlanner: boolean;
+  readonly injectGuidance: boolean;
+  readonly tracePath: string | null;
+}
+
+export interface RoleOverridePatch {
+  planner?: ModelRoleConfig;
+  executors?: Record<string, ModelRoleConfig | null>;
+  defaultExecutor?: string;
+  reviewer?: ModelRoleConfig | null;
+  reviewCadence?: number;
+  maxReviewSteps?: number;
+  failureHandbackThreshold?: number;
+}
+
+export interface ModelSelection {
+  provider: string;
+  model: string;
+  reasoningEffort?: string;
+}
+
 /**
  * Default mutating tool names blocked by `plan_mode_gate` in read-only phases
  * (`plan` and `review`). Covers both DSH built-in names (lowercase) and
  * common PascalCase names used by sibling harnesses.
  */
-export const DEFAULT_WRITE_TOOLS = Object.freeze([
+export const DEFAULT_WRITE_TOOLS: readonly string[] = Object.freeze([
   'write',
   'edit',
   'apply_patch',
@@ -41,41 +116,41 @@ const ALLOWED_TOP_KEYS = new Set([
 
 const ALLOWED_ROLE_KEYS = new Set(['provider', 'model', 'reasoningEffort', 'description']);
 
-function assertPlainObject(value, label) {
+function assertPlainObject(value: unknown, label: string): asserts value is Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new Error(`model-orchestrator config: ${label} must be a plain object`);
   }
 }
 
-function assertNonEmptyString(value, label) {
+function assertNonEmptyString(value: unknown, label: string): string {
   if (typeof value !== 'string' || value.trim() === '') {
     throw new Error(`model-orchestrator config: ${label} must be a non-empty string`);
   }
   return value.trim();
 }
 
-function assertNonNegativeInt(value, label) {
-  if (!Number.isInteger(value) || value < 0) {
+function assertNonNegativeInt(value: unknown, label: string): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
     throw new Error(`model-orchestrator config: ${label} must be a non-negative integer`);
   }
   return value;
 }
 
-function assertPositiveInt(value, label) {
-  if (!Number.isInteger(value) || value <= 0) {
+function assertPositiveInt(value: unknown, label: string): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value <= 0) {
     throw new Error(`model-orchestrator config: ${label} must be a positive integer`);
   }
   return value;
 }
 
-export function resolveRole(raw, label) {
+export function resolveRole(raw: unknown, label: string): Readonly<ModelRoleConfig> {
   assertPlainObject(raw, label);
   for (const key of Object.keys(raw)) {
     if (!ALLOWED_ROLE_KEYS.has(key)) {
       throw new Error(`model-orchestrator config: unknown key ${label}.${key}`);
     }
   }
-  const role = {
+  const role: ModelRoleConfig = {
     provider: assertNonEmptyString(raw.provider, `${label}.provider`),
     model: assertNonEmptyString(raw.model, `${label}.model`),
   };
@@ -88,13 +163,17 @@ export function resolveRole(raw, label) {
   return Object.freeze(role);
 }
 
-export function expandHome(filePath) {
+export function expandHome(filePath: string): string {
   if (filePath === '~') return os.homedir();
   if (filePath.startsWith('~/')) return path.join(os.homedir(), filePath.slice(2));
   return filePath;
 }
 
-function resolveExecutors(raw) {
+function resolveExecutors(raw: Record<string, unknown>): {
+  executors: Readonly<Record<string, Readonly<ModelRoleConfig>>>;
+  defaultExecutor: string;
+  executor: Readonly<ModelRoleConfig>;
+} {
   const hasSingle = raw.executor !== undefined;
   const hasMap = raw.executors !== undefined;
 
@@ -119,29 +198,31 @@ function resolveExecutors(raw) {
   if (keys.length === 0) {
     throw new Error('model-orchestrator config: `executors` must define at least one named executor');
   }
-  const built = {};
+  const built: Record<string, Readonly<ModelRoleConfig>> = {};
   for (const key of keys) {
     const cleanKey = assertNonEmptyString(key, `executors key "${key}"`);
     built[cleanKey] = resolveRole(raw.executors[key], `executors.${cleanKey}`);
   }
   const executors = Object.freeze(built);
+  const firstKey = Object.keys(executors)[0]!;
   const defaultExecutor = raw.defaultExecutor !== undefined
     ? assertNonEmptyString(raw.defaultExecutor, 'defaultExecutor')
     : Object.hasOwn(executors, 'default')
       ? 'default'
-      : Object.keys(executors)[0];
-  if (!Object.hasOwn(executors, defaultExecutor)) {
+      : firstKey;
+  const defaultRole = executors[defaultExecutor];
+  if (!Object.hasOwn(executors, defaultExecutor) || !defaultRole) {
     throw new Error(
       `model-orchestrator config: defaultExecutor "${defaultExecutor}" not found in executors (${Object.keys(executors).join(', ')})`,
     );
   }
-  return { executors, defaultExecutor, executor: executors[defaultExecutor] };
+  return { executors, defaultExecutor, executor: defaultRole };
 }
 
 /**
  * Validate and normalize Model Orchestrator config.
  */
-export function resolveConfig(raw) {
+export function resolveConfig(raw: unknown): ResolvedModelOrchestratorConfig {
   assertPlainObject(raw, 'root');
   for (const key of Object.keys(raw)) {
     if (!ALLOWED_TOP_KEYS.has(key)) {
@@ -187,7 +268,7 @@ export function resolveConfig(raw) {
     ? true
     : Boolean(raw.blockWriteInLead);
 
-  let writeTools = DEFAULT_WRITE_TOOLS;
+  let writeTools: readonly string[] = DEFAULT_WRITE_TOOLS;
   if (raw.writeTools !== undefined) {
     if (!Array.isArray(raw.writeTools)) {
       throw new Error('model-orchestrator config: writeTools must be an array of tool names');
@@ -198,7 +279,7 @@ export function resolveConfig(raw) {
   }
 
   // Named after the actual division of labor (high-intelligence decisions vs routine high-IO execution),
-  // avoiding the misleading "plan mode = prose-only doc" framing and colliding with built-in `delegate_execution`.
+  // avoiding the misleading "plan mode = prose-only doc" framing and colliding with built-in `exit_plan_mode`.
   const exitToolName = raw.exitToolName === undefined
     ? 'delegate_execution'
     : assertNonEmptyString(raw.exitToolName, 'exitToolName');
@@ -217,20 +298,20 @@ export function resolveConfig(raw) {
   }
 
   // Slash command name (lowercase, no leading slash); set `false` or `""` to disable command registration.
-  let commandName = 'orch';
+  let commandName: string | null = 'orch';
   if (raw.commandName === false || raw.commandName === null || raw.commandName === '') {
     commandName = null;
   } else if (raw.commandName !== undefined) {
     const cleaned = assertNonEmptyString(raw.commandName, 'commandName').replace(/^\/+/, '').toLowerCase();
     if (!/^[a-z0-9][a-z0-9_-]*$/.test(cleaned)) {
-      throw new Error(`model-orchestrator config: invalid commandName "${raw.commandName}"`);
+      throw new Error(`model-orchestrator config: invalid commandName "${String(raw.commandName)}"`);
     }
     commandName = cleaned;
   }
 
   // `undefined` defers to `$DSH_HOME/orchestrator-overrides.json` once Cordis mounts;
   // explicit `false` / `null` / `""` opts out of persistence entirely.
-  let overridesPath;
+  let overridesPath: string | null | undefined;
   if (raw.overridesPath === false || raw.overridesPath === null || raw.overridesPath === '') {
     overridesPath = null;
   } else if (raw.overridesPath === undefined) {
@@ -247,7 +328,7 @@ export function resolveConfig(raw) {
     ? true
     : Boolean(raw.injectGuidance);
 
-  let tracePath = null;
+  let tracePath: string | null = null;
   if (raw.tracePath !== undefined && raw.tracePath !== null && raw.tracePath !== '') {
     tracePath = expandHome(assertNonEmptyString(raw.tracePath, 'tracePath'));
   }
@@ -282,9 +363,15 @@ export function resolveConfig(raw) {
  * (non-empty strings, cadence bounds, distinct tool names) as static startup config.
  * Passing `null` for `reviewer` or an executor key explicitly deletes it.
  */
-export function applyConfigOverrides(baseConfig, overrides) {
+export function applyConfigOverrides(
+  baseConfig: ResolvedModelOrchestratorConfig,
+  overrides: RoleOverridePatch | null | undefined,
+): ResolvedModelOrchestratorConfig {
   if (!overrides || typeof overrides !== 'object') return baseConfig;
-  const nextExecutors = { ...baseConfig.executors, ...(overrides.executors ?? {}) };
+  const nextExecutors: Record<string, ModelRoleConfig | null> = {
+    ...baseConfig.executors,
+    ...(overrides.executors ?? {}),
+  };
   // Remove explicitly deleted executor tiers (`null`)
   for (const [k, v] of Object.entries(nextExecutors)) {
     if (v === null) delete nextExecutors[k];
@@ -295,7 +382,7 @@ export function applyConfigOverrides(baseConfig, overrides) {
       : Object.keys(nextExecutors)[0]
   );
 
-  const rawMerged = {
+  const rawMerged: Record<string, unknown> = {
     planner: overrides.planner ?? baseConfig.planner,
     executors: nextExecutors,
     defaultExecutor: nextDefault,
@@ -327,13 +414,13 @@ export function applyConfigOverrides(baseConfig, overrides) {
   return resolveConfig(rawMerged);
 }
 
-export function roleToSelection(role) {
+export function roleToSelection(role: Readonly<ModelRoleConfig>): ModelSelection {
   return role.reasoningEffort !== undefined
     ? { provider: role.provider, model: role.model, reasoningEffort: role.reasoningEffort }
     : { provider: role.provider, model: role.model };
 }
 
-export function formatRole(role) {
+export function formatRole(role: Readonly<ModelRoleConfig>): string {
   const eff = role.reasoningEffort ? ` (${role.reasoningEffort})` : '';
   return `${role.provider}/${role.model}${eff}`;
 }

@@ -4,20 +4,25 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { resolveConfig, applyConfigOverrides, roleToSelection, formatRole } from '../src/config.js';
+import {
+  resolveConfig,
+  applyConfigOverrides,
+  roleToSelection,
+  formatRole,
+} from '../src/config.js';
 import {
   parseRoleSpec,
   handleSlashCommand,
   loadOverridesFile,
   saveOverridesFile,
   removeOverridesFile,
+  type CommandControllerSurface,
 } from '../src/commands.js';
 import {
   PLAN_EXECUTE_EVENT,
   createInitialState,
   exitPlanMode,
   requestReview,
-  enterPlanMode,
   latchReviewDue,
   onAssistantStepCompleted,
   onToolOutcome,
@@ -55,6 +60,7 @@ test('resolveConfig applies defaults and validates strictly', () => {
   assert.equal(BASE_CONFIG.blockWriteInLead, true);
   assert.equal(BASE_CONFIG.exitToolName, 'delegate_execution');
   assert.equal(BASE_CONFIG.enterToolName, 'return_to_lead');
+  assert.equal(BASE_CONFIG.commandName, 'orch');
   assert.equal(BASE_CONFIG.defaultExecutor, 'default');
   assert.equal(BASE_CONFIG.reviewer, null);
   assert.deepEqual(roleToSelection(BASE_CONFIG.planner), {
@@ -67,7 +73,7 @@ test('resolveConfig applies defaults and validates strictly', () => {
   // Multi-model config
   assert.deepEqual(Object.keys(MULTI_CONFIG.executors), ['standard', 'fast']);
   assert.equal(MULTI_CONFIG.defaultExecutor, 'standard');
-  assert.equal(MULTI_CONFIG.reviewer.model, 'rev-model');
+  assert.equal(MULTI_CONFIG.reviewer?.model, 'rev-model');
 
   // Mutually exclusive executor vs executors
   assert.throws(() => resolveConfig({
@@ -113,40 +119,35 @@ test('multi-executor selection and unknown executor rejection', () => {
   assert.equal(rFast.targetRole.model, 'model-b');
   assert.equal(rFast.state.activeExecutor, 'fast');
 
-  // Unknown executor throws
   assert.throws(
     () => exitPlanMode(s0, { plan: 'Bad role', executor: 'nonexistent' }, MULTI_CONFIG),
     /Unknown executor/,
   );
 
-  // Default executor used when omitted
   const rDef = exitPlanMode(s0, { plan: 'Default run' }, MULTI_CONFIG);
+  assert.equal(rDef.ok, true);
   assert.equal(rDef.executorName, 'standard');
   assert.equal(rDef.targetRole.model, 'model-a');
 });
 
 test('reviewer role enforces read-only gate, maxReviewSteps, and PlanHandback', () => {
   const s0 = createInitialState(MULTI_CONFIG);
-  const rv = requestReview(s0, { scope: 'src/a.js:1-40' }, MULTI_CONFIG);
+  const rv = requestReview(s0, { scope: 'src/a.ts:1-40' }, MULTI_CONFIG);
   assert.equal(rv.ok, true);
   assert.equal(rv.state.phase, 'review');
   assert.equal(rv.targetRole.model, 'rev-model');
 
-  // Review mode blocks writes, allows reads
-  assert.match(evaluateToolGate(rv.state, 'edit', MULTI_CONFIG, WRITE_TOOLS), /REVIEW mode/);
+  assert.match(evaluateToolGate(rv.state, 'edit', MULTI_CONFIG, WRITE_TOOLS) ?? '', /REVIEW mode/);
   assert.equal(evaluateToolGate(rv.state, 'read', MULTI_CONFIG, WRITE_TOOLS), undefined);
-
-  // Double request_review rejected
   assert.equal(requestReview(rv.state, { scope: 'again' }, MULTI_CONFIG).ok, false);
 
-  // maxReviewSteps=3 latches reviewDue, then PlanHandback forces return to planner
   let st = rv.state;
   st = onAssistantStepCompleted(st, { calledEnterPlan: false, calledExitPlan: false, calledRequestReview: false }, MULTI_CONFIG).state;
   st = onAssistantStepCompleted(st, { calledEnterPlan: false, calledExitPlan: false, calledRequestReview: false }, MULTI_CONFIG).state;
   const cap = onAssistantStepCompleted(st, { calledEnterPlan: false, calledExitPlan: false, calledRequestReview: false }, MULTI_CONFIG);
   assert.equal(cap.action, 'latch_review_due');
   assert.equal(cap.state.reviewDueReason, 'review_step_cap');
-  assert.match(evaluateToolGate(cap.state, 'read', MULTI_CONFIG, WRITE_TOOLS), /\[plan review due\]/);
+  assert.match(evaluateToolGate(cap.state, 'read', MULTI_CONFIG, WRITE_TOOLS) ?? '', /\[plan review due\]/);
   assert.equal(evaluateToolGate(cap.state, 'return_to_lead', MULTI_CONFIG, WRITE_TOOLS), undefined);
 
   const hb = onAssistantStepCompleted(cap.state, { calledEnterPlan: false, calledExitPlan: false, calledRequestReview: false }, MULTI_CONFIG);
@@ -157,11 +158,10 @@ test('reviewer role enforces read-only gate, maxReviewSteps, and PlanHandback', 
 
 test('plan_mode_gate enforces read-only in plan phase and full lock on reviewDue', () => {
   const s0 = createInitialState(BASE_CONFIG);
-  assert.match(evaluateToolGate(s0, 'edit', BASE_CONFIG, WRITE_TOOLS), /LEAD phase/);
-  assert.match(evaluateToolGate(s0, 'write', BASE_CONFIG, WRITE_TOOLS), /LEAD phase/);
+  assert.match(evaluateToolGate(s0, 'edit', BASE_CONFIG, WRITE_TOOLS) ?? '', /LEAD phase/);
+  assert.match(evaluateToolGate(s0, 'write', BASE_CONFIG, WRITE_TOOLS) ?? '', /LEAD phase/);
   assert.equal(evaluateToolGate(s0, 'read', BASE_CONFIG, WRITE_TOOLS), undefined);
 
-  // When blockWriteInLead=false, strong model may edit directly without forced handoff
   const allowDirect = resolveConfig({
     planner: { provider: 'p', model: 'm1' },
     executor: { provider: 'p', model: 'm2' },
@@ -169,12 +169,12 @@ test('plan_mode_gate enforces read-only in plan phase and full lock on reviewDue
   });
   assert.equal(evaluateToolGate(s0, 'edit', allowDirect, WRITE_TOOLS), undefined);
 
-  const exec = exitPlanMode(s0, { plan: 'Edit foo.js and run tests' }, BASE_CONFIG).state;
+  const exec = exitPlanMode(s0, { plan: 'Edit foo.ts and run tests' }, BASE_CONFIG).state;
   assert.equal(evaluateToolGate(exec, 'edit', BASE_CONFIG, WRITE_TOOLS), undefined);
 
   const latched = latchReviewDue(exec, 'cadence_cap', '[plan review due]').state;
-  assert.match(evaluateToolGate(latched, 'read', BASE_CONFIG, WRITE_TOOLS), /\[plan review due\]/);
-  assert.match(evaluateToolGate(latched, 'delegate_execution', BASE_CONFIG, WRITE_TOOLS), /\[plan review due\]/);
+  assert.match(evaluateToolGate(latched, 'read', BASE_CONFIG, WRITE_TOOLS) ?? '', /\[plan review due\]/);
+  assert.match(evaluateToolGate(latched, 'delegate_execution', BASE_CONFIG, WRITE_TOOLS) ?? '', /\[plan review due\]/);
   assert.equal(evaluateToolGate(latched, 'return_to_lead', BASE_CONFIG, WRITE_TOOLS), undefined);
 });
 
@@ -194,7 +194,7 @@ test('review_cadence latches reviewDue then PlanHandback force-returns if execut
   const latched = onAssistantStepCompleted(state, { calledEnterPlan: false, calledExitPlan: false, calledRequestReview: false }, BASE_CONFIG);
   assert.equal(latched.action, 'latch_review_due');
   const consumed = consumePendingNotice(latched.state);
-  assert.match(consumed.notice, /2 invocations/);
+  assert.match(consumed.notice ?? '', /2 invocations/);
   const hb = onAssistantStepCompleted(consumed.state, { calledEnterPlan: false, calledExitPlan: false, calledRequestReview: false }, BASE_CONFIG);
   assert.equal(hb.action, 'plan_handback');
   assert.equal(hb.state.phase, 'plan');
@@ -257,7 +257,6 @@ test('extractUsage captures cached_tokens and reasoning_tokens; appendTrace writ
     reasoningTokens: 40,
   });
 
-  // Also supports Anthropic-style thinking_tokens
   const uAnthropic = extractUsage({
     usage: {
       input_tokens: 1200,
@@ -266,8 +265,8 @@ test('extractUsage captures cached_tokens and reasoning_tokens; appendTrace writ
       output_tokens_details: { thinking_tokens: 33 },
     },
   });
-  assert.equal(uAnthropic.cacheReadTokens, 1024);
-  assert.equal(uAnthropic.reasoningTokens, 33);
+  assert.equal(uAnthropic?.cacheReadTokens, 1024);
+  assert.equal(uAnthropic?.reasoningTokens, 33);
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-pe-test-'));
   const traceFile = path.join(tmpDir, 'nested', 'trace.jsonl');
@@ -293,10 +292,14 @@ test('runtime /orch slash command hot-swaps models, validates catalog, persists 
   const ovrFile = path.join(tmpDir, 'overrides.json');
 
   try {
-    const selected = [];
+    const selected: Array<{ provider: string; model: string; reasoningEffort?: string }> = [];
     const agent = {
-      session: { id: 's-cmd', events: [], append() {} },
-      model: { select(s) { selected.push(s); } },
+      session: { id: 's-cmd', events: [] },
+      model: {
+        select(s: unknown) {
+          selected.push(s as { provider: string; model: string; reasoningEffort?: string });
+        },
+      },
     };
 
     const baseConfig = resolveConfig({
@@ -308,56 +311,77 @@ test('runtime /orch slash command hot-swaps models, validates catalog, persists 
       overridesPath: ovrFile,
     });
 
-    // Minimal controller harness matching ModelOrchestratorController's command surface
-    const controller = {
-      baseConfig,
+    const states = new Map([['s-cmd', createInitialState(baseConfig)]]);
+    let overrides: Record<string, any> = {};
+
+    const controller: CommandControllerSurface & { config: typeof baseConfig } = {
       config: baseConfig,
-      overrides: {},
       overridesFilePath: ovrFile,
-      states: new Map([['s-cmd', createInitialState(baseConfig)]]),
       ctx: {
+        tools: { register: () => () => {} },
+        systemPrompt: { section: () => {} },
+        on: () => {},
         llm: {
           listProviders: () => [{ id: 'p1' }, { id: 'p2' }],
-          listModels: async (pid) => (pid === 'p1' ? [{ id: 'm-plan' }, { id: 'm-fast' }, { id: 'm-pro' }] : [{ id: 'm-alt', name: 'Alt Model' }]),
-          isModelInCatalog: async (pid, mid) => (pid === 'p1' ? ['m-plan', 'm-fast', 'm-pro'].includes(mid) : mid === 'm-alt'),
+          listModels: async (pid) =>
+            pid === 'p1'
+              ? [{ id: 'm-plan' }, { id: 'm-fast' }, { id: 'm-pro' }]
+              : [{ id: 'm-alt', name: 'Alt Model' }],
+          isModelInCatalog: async (pid, mid) =>
+            pid === 'p1' ? ['m-plan', 'm-fast', 'm-pro'].includes(mid) : mid === 'm-alt',
         },
       },
-      getState(id) { return this.states.get(id); },
-      setState(sess, st) { this.states.set(sess.id, st); },
-      roleForState(st) {
-        if (st.phase === 'execute') return this.config.executors[st.activeExecutor ?? this.config.defaultExecutor];
-        if (st.phase === 'review' && this.config.reviewer) return this.config.reviewer;
-        return this.config.planner;
+      getState(id) {
+        return states.get(id)!;
       },
       async updateRoles(patch, { agent: ag } = {}) {
         const merged = {
-          ...this.overrides,
+          ...overrides,
           ...patch,
-          ...(patch.executors ? { executors: { ...(this.overrides.executors ?? {}), ...patch.executors } } : {}),
+          ...(patch.executors ? { executors: { ...(overrides.executors ?? {}), ...patch.executors } } : {}),
         };
-        this.config = applyConfigOverrides(this.baseConfig, merged);
-        this.overrides = merged;
-        saveOverridesFile(this.overridesFilePath, this.overrides);
-        if (ag) ag.model.select(roleToSelection(this.roleForState(this.getState(ag.session.id))));
+        controller.config = applyConfigOverrides(baseConfig, merged);
+        overrides = merged;
+        saveOverridesFile(ovrFile, overrides);
+        if (ag) {
+          const st = states.get(ag.session.id)!;
+          const role = st.phase === 'execute'
+            ? controller.config.executors[st.activeExecutor ?? controller.config.defaultExecutor]!
+            : st.phase === 'review' && controller.config.reviewer
+              ? controller.config.reviewer
+              : controller.config.planner;
+          ag.model.select(roleToSelection(role));
+        }
+        return controller.config;
       },
       async resetRoles({ agent: ag } = {}) {
-        this.overrides = {};
-        this.config = this.baseConfig;
-        removeOverridesFile(this.overridesFilePath);
+        overrides = {};
+        controller.config = baseConfig;
+        removeOverridesFile(ovrFile);
         if (ag) {
-          const st = this.getState(ag.session.id);
-          const safe = st.activeExecutor && !Object.hasOwn(this.config.executors, st.activeExecutor)
-            ? { ...st, activeExecutor: st.phase === 'execute' ? this.config.defaultExecutor : null }
+          const st = states.get(ag.session.id)!;
+          const safe = st.activeExecutor && !Object.hasOwn(controller.config.executors, st.activeExecutor)
+            ? { ...st, activeExecutor: st.phase === 'execute' ? controller.config.defaultExecutor : null }
             : st;
-          this.setState(ag.session, safe);
-          ag.model.select(roleToSelection(this.roleForState(safe)));
+          states.set(ag.session.id, safe);
+          const role = safe.phase === 'execute'
+            ? controller.config.executors[safe.activeExecutor ?? controller.config.defaultExecutor]!
+            : controller.config.planner;
+          ag.model.select(roleToSelection(role));
         }
+        return controller.config;
       },
       switchSessionPhase(ag, phase, execName) {
-        const cur = this.getState(ag.session.id);
-        const next = { ...cur, phase, activeExecutor: phase === 'execute' ? (execName ?? this.config.defaultExecutor) : null };
-        this.setState(ag.session, next);
-        const role = this.roleForState(next);
+        const cur = states.get(ag.session.id)!;
+        const next = {
+          ...cur,
+          phase,
+          activeExecutor: phase === 'execute' ? (execName ?? controller.config.defaultExecutor) : null,
+        };
+        states.set(ag.session.id, next);
+        const role = phase === 'execute'
+          ? controller.config.executors[next.activeExecutor!]!
+          : controller.config.planner;
         ag.model.select(roleToSelection(role));
         return role;
       },
@@ -371,38 +395,32 @@ test('runtime /orch slash command hot-swaps models, validates catalog, persists 
     assert.equal(modRes.kind, 'success');
     assert.match(modRes.text, /p2\/m-alt \(Alt Model\)/);
 
-    // Reject unknown model in catalog
     const badModel = await handleSlashCommand(controller, { agent, rawInput: 'planner p1/not-a-model' });
     assert.equal(badModel.kind, 'error');
     assert.match(badModel.text, /not in provider "p1" catalog/);
 
-    // Hot-swap planner + immediately updates live agent in plan phase + persists JSON
     const okPlan = await handleSlashCommand(controller, { agent, rawInput: 'planner p1/m-pro medium' });
     assert.equal(okPlan.kind, 'success');
-    assert.equal(selected.at(-1).model, 'm-pro');
-    assert.equal(selected.at(-1).reasoningEffort, 'medium');
-    assert.equal(loadOverridesFile(ovrFile).planner.model, 'm-pro');
+    assert.equal(selected.at(-1)?.model, 'm-pro');
+    assert.equal(selected.at(-1)?.reasoningEffort, 'medium');
+    assert.equal(loadOverridesFile(ovrFile)?.planner?.model, 'm-pro');
 
-    // Add a new named executor tier and set as default
     const addExec = await handleSlashCommand(controller, { agent, rawInput: 'executor heavy p2/m-alt high' });
     assert.equal(addExec.kind, 'success');
     const setDef = await handleSlashCommand(controller, { agent, rawInput: 'default heavy' });
     assert.equal(setDef.kind, 'success');
     assert.equal(controller.config.defaultExecutor, 'heavy');
 
-    // Enable and disable reviewer
     assert.equal((await handleSlashCommand(controller, { agent, rawInput: 'reviewer p1/m-pro medium' })).kind, 'success');
-    assert.equal(controller.config.reviewer.model, 'm-pro');
+    assert.equal(controller.config.reviewer?.model, 'm-pro');
     assert.equal((await handleSlashCommand(controller, { agent, rawInput: 'reviewer off' })).kind, 'success');
     assert.equal(controller.config.reviewer, null);
 
-    // Update cadence and manually switch phase
     assert.equal((await handleSlashCommand(controller, { agent, rawInput: 'cadence 20' })).kind, 'success');
     assert.equal(controller.config.reviewCadence, 20);
     assert.equal((await handleSlashCommand(controller, { agent, rawInput: 'phase execute' })).kind, 'success');
-    assert.equal(selected.at(-1).model, 'm-alt');
+    assert.equal(selected.at(-1)?.model, 'm-alt');
 
-    // Reset restores initial config and deletes overrides file
     assert.equal((await handleSlashCommand(controller, { agent, rawInput: 'reset' })).kind, 'success');
     assert.equal(controller.config.planner.model, 'm-plan');
     assert.equal(fs.existsSync(ovrFile), false);

@@ -1,8 +1,8 @@
-node_modules/
 .DS_Store
+node_modules/
+dist/
+dist-test/
+package-lock.json
 *.log
 *.jsonl
-.env
-.env.*
-dist/
-coverage/
+.env*

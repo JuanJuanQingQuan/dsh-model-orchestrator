@@ -1,14 +1,50 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { formatRole } from './config.js';
+import type { ContextLike, LoggerLike } from '@deepseek-ai/cordis';
+import {
+  formatRole,
+  type ModelRoleConfig,
+  type ResolvedModelOrchestratorConfig,
+  type RoleOverridePatch,
+} from './config.js';
+import type { ModelOrchestratorState } from './state.js';
+
+export interface AgentLike {
+  session: { id: string; events?: unknown[] };
+  model: { select: (selection: unknown) => void };
+}
+
+export interface CommandControllerSurface {
+  readonly ctx: ContextLike;
+  readonly config: ResolvedModelOrchestratorConfig;
+  readonly overridesFilePath: string | null;
+  getState(sessionId: string): ModelOrchestratorState;
+  updateRoles(
+    patch: RoleOverridePatch,
+    options?: { agent?: AgentLike | null; persist?: boolean },
+  ): Promise<ResolvedModelOrchestratorConfig>;
+  resetRoles(
+    options?: { agent?: AgentLike | null; persist?: boolean },
+  ): Promise<ResolvedModelOrchestratorConfig>;
+  switchSessionPhase(
+    agent: AgentLike,
+    targetPhase: 'plan' | 'execute',
+    executorArg?: string,
+  ): Readonly<ModelRoleConfig>;
+}
+
+export interface SlashCommandResult {
+  kind: 'success' | 'error';
+  text: string;
+}
 
 /**
  * Parse `<provider>/<model>` (where `<model>` itself may contain `/`, e.g. `org/model-v1`)
  * and optional `[effort]`.
  */
-export function parseRoleSpec(routeToken, effortToken) {
+export function parseRoleSpec(routeToken: unknown, effortToken?: unknown): ModelRoleConfig {
   if (typeof routeToken !== 'string' || !routeToken.includes('/')) {
-    throw new Error(`Expected <provider>/<model> (got "${routeToken ?? ''}")`);
+    throw new Error(`Expected <provider>/<model> (got "${String(routeToken ?? '')}")`);
   }
   const slashIdx = routeToken.indexOf('/');
   const provider = routeToken.slice(0, slashIdx).trim();
@@ -16,20 +52,26 @@ export function parseRoleSpec(routeToken, effortToken) {
   if (!provider || !model) {
     throw new Error(`Both provider and model must be non-empty in "${routeToken}"`);
   }
-  const role = { provider, model };
+  const role: ModelRoleConfig = { provider, model };
   if (effortToken !== undefined && effortToken !== '') {
     role.reasoningEffort = String(effortToken).trim();
   }
   return role;
 }
 
-export function loadOverridesFile(filePath, logger) {
+export function loadOverridesFile(
+  filePath: string | null | undefined,
+  logger?: LoggerLike,
+): RoleOverridePatch | null {
   if (!filePath || !fs.existsSync(filePath)) return null;
   try {
-    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null;
+    const raw: unknown = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    return raw && typeof raw === 'object' && !Array.isArray(raw)
+      ? (raw as RoleOverridePatch)
+      : null;
   } catch (err) {
-    logger?.warn?.('dsh-model-orchestrator: failed to read overrides at %s: %s', filePath, err?.message ?? err);
+    const msg = err instanceof Error ? err.message : String(err);
+    logger?.warn?.('dsh-model-orchestrator: failed to read overrides at %s: %s', filePath, msg);
     return null;
   }
 }
@@ -38,7 +80,10 @@ export function loadOverridesFile(filePath, logger) {
  * Atomically persist runtime role overrides via write-to-temp + rename
  * so a crash mid-write never leaves a truncated JSON file at startup.
  */
-export function saveOverridesFile(filePath, overrides) {
+export function saveOverridesFile(
+  filePath: string | null | undefined,
+  overrides: RoleOverridePatch,
+): void {
   if (!filePath) return;
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
@@ -47,7 +92,7 @@ export function saveOverridesFile(filePath, overrides) {
   fs.renameSync(tmp, filePath);
 }
 
-export function removeOverridesFile(filePath) {
+export function removeOverridesFile(filePath: string | null | undefined): boolean {
   if (!filePath) return false;
   try {
     if (fs.existsSync(filePath)) {
@@ -60,7 +105,11 @@ export function removeOverridesFile(filePath) {
   return false;
 }
 
-export function formatStatusReport(controller, sessionId, cmdName) {
+export function formatStatusReport(
+  controller: CommandControllerSurface,
+  sessionId?: string | null,
+  cmdName?: string | null,
+): string {
   const cfg = controller.config;
   const st = sessionId ? controller.getState(sessionId) : null;
   const lines = ['[Model Orchestrator Status]'];
@@ -98,8 +147,12 @@ export function formatStatusReport(controller, sessionId, cmdName) {
   return lines.join('\n');
 }
 
-async function listAvailableModelsText(ctx) {
-  const llm = ctx.llm ?? ctx.get?.('llm');
+function getLlmService(ctx: ContextLike): ContextLike['llm'] | undefined {
+  return ctx.llm ?? (ctx.get?.('llm') as ContextLike['llm'] | undefined);
+}
+
+async function listAvailableModelsText(ctx: ContextLike): Promise<string> {
+  const llm = getLlmService(ctx);
   if (!llm || typeof llm.listProviders !== 'function') {
     return 'LLM service is not mounted; cannot enumerate models.';
   }
@@ -109,10 +162,10 @@ async function listAvailableModelsText(ctx) {
   }
   const lines = ['[Available Provider/Model Routes]'];
   for (const p of providers) {
-    const pid = p.id ?? p.provider ?? String(p);
-    let models = [];
+    const pid = typeof p === 'string' ? p : (p.id ?? p.provider ?? String(p));
+    let models: Array<{ id?: string; model?: string; name?: string } | string> = [];
     try {
-      models = await llm.listModels(pid);
+      models = (await llm.listModels?.(pid)) ?? [];
     } catch {
       models = [];
     }
@@ -122,8 +175,8 @@ async function listAvailableModelsText(ctx) {
     }
     lines.push(`- ${pid}:`);
     for (const m of models) {
-      const mid = m.id ?? m.model ?? String(m);
-      const label = m.name && m.name !== mid ? ` (${m.name})` : '';
+      const mid = typeof m === 'string' ? m : (m.id ?? m.model ?? String(m));
+      const label = typeof m !== 'string' && m.name && m.name !== mid ? ` (${m.name})` : '';
       lines.push(`    ${pid}/${mid}${label}`);
     }
   }
@@ -135,20 +188,20 @@ async function listAvailableModelsText(ctx) {
  * Skips catalog rejection for providers that advertise no catalog models so custom
  * passthrough routes remain configurable without failing prematurely.
  */
-async function validateModelIfPossible(ctx, role) {
-  const llm = ctx.llm ?? ctx.get?.('llm');
+async function validateModelIfPossible(ctx: ContextLike, role: ModelRoleConfig): Promise<void> {
+  const llm = getLlmService(ctx);
   if (!llm || typeof llm.listProviders !== 'function') return;
   const providers = llm.listProviders();
   if (!Array.isArray(providers) || providers.length === 0) return;
-  const knownProvider = providers.some((p) => (p.id ?? p) === role.provider);
+  const knownProvider = providers.some((p) => (typeof p === 'string' ? p : (p.id ?? p)) === role.provider);
   if (!knownProvider) {
-    const ids = providers.map((p) => p.id ?? p).join(', ');
+    const ids = providers.map((p) => (typeof p === 'string' ? p : (p.id ?? String(p)))).join(', ');
     throw new Error(`Provider "${role.provider}" is not registered (available: ${ids})`);
   }
   if (typeof llm.isModelInCatalog === 'function') {
-    let models = [];
+    let models: Array<{ id?: string; model?: string; name?: string } | string> = [];
     try {
-      models = await llm.listModels(role.provider);
+      models = (await llm.listModels?.(role.provider)) ?? [];
     } catch {
       models = [];
     }
@@ -156,7 +209,10 @@ async function validateModelIfPossible(ctx, role) {
     if (Array.isArray(models) && models.length > 0) {
       const inCatalog = await llm.isModelInCatalog(role.provider, role.model);
       if (!inCatalog) {
-        const sample = models.slice(0, 8).map((m) => m.id ?? m).join(', ');
+        const sample = models
+          .slice(0, 8)
+          .map((m) => (typeof m === 'string' ? m : (m.id ?? String(m))))
+          .join(', ');
         throw new Error(
           `Model "${role.model}" is not in provider "${role.provider}" catalog (${sample}${models.length > 8 ? ', ...' : ''})`,
         );
@@ -167,12 +223,15 @@ async function validateModelIfPossible(ctx, role) {
 
 /**
  * Execute a `/orch ...` slash command line against ModelOrchestratorController.
- * @returns {Promise<{kind: 'success' | 'error', text: string}>}
  */
-export async function handleSlashCommand(controller, { agent, rawInput }) {
+export async function handleSlashCommand(
+  controller: CommandControllerSurface,
+  invocation: { agent?: AgentLike | null; rawInput?: string },
+): Promise<SlashCommandResult> {
   const cmdName = controller.config.commandName || 'orch';
-  const tokens = String(rawInput ?? '').trim().split(/\s+/).filter(Boolean);
+  const tokens = String(invocation.rawInput ?? '').trim().split(/\s+/).filter(Boolean);
   const sub = (tokens[0] ?? 'status').toLowerCase();
+  const agent = invocation.agent ?? null;
 
   try {
     if (sub === 'status' || sub === 'help') {
@@ -206,9 +265,9 @@ export async function handleSlashCommand(controller, { agent, rawInput }) {
       if (!tokens[1]) {
         throw new Error(`Usage: /${cmdName} executor [name] <provider>/<model> [reasoningEffort]`);
       }
-      let tierName;
-      let routeTok;
-      let effortTok;
+      let tierName: string;
+      let routeTok: string | undefined;
+      let effortTok: string | undefined;
       if (tokens[1].includes('/')) {
         tierName = controller.config.defaultExecutor;
         routeTok = tokens[1];
@@ -228,7 +287,7 @@ export async function handleSlashCommand(controller, { agent, rawInput }) {
       await controller.updateRoles({ executors: { [tierName]: role } }, { agent });
       return {
         kind: 'success',
-        text: `Updated executor "${tierName}" -> ${formatRole(controller.config.executors[tierName])}`,
+        text: `Updated executor "${tierName}" -> ${formatRole(controller.config.executors[tierName]!)}`,
       };
     }
 
@@ -257,7 +316,7 @@ export async function handleSlashCommand(controller, { agent, rawInput }) {
       await controller.updateRoles({ reviewer: role }, { agent });
       return {
         kind: 'success',
-        text: `Updated reviewer -> ${formatRole(controller.config.reviewer)}`,
+        text: `Updated reviewer -> ${formatRole(controller.config.reviewer!)}`,
       };
     }
 
@@ -302,7 +361,7 @@ export async function handleSlashCommand(controller, { agent, rawInput }) {
   } catch (err) {
     return {
       kind: 'error',
-      text: err?.message ?? String(err),
+      text: err instanceof Error ? err.message : String(err),
     };
   }
 }

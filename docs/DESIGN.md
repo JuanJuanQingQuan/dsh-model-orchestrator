@@ -31,18 +31,18 @@ Existing multi-model cost-reduction patterns each break down on long-horizon cod
 
 ### Reshaping the Task Curve on One Trajectory
 
-1. **Read-only front-loading (`plan` phase)**: Every fresh session starts on the configured `planner` model. Mutating file tools are blocked at the runtime boundary, so the Planner investigates the codebase read-only and produces a concrete `<plan>` containing target file paths, key code snippets or contracts, verification commands, and explicit `Re-plan if` stop conditions.
+1. **Read-only front-loading (`plan` phase)**: Every fresh session starts on the configured `planner` model. When `blockWriteInLead` is `true` (default), mutating file tools are blocked at the runtime boundary, so the Planner investigates the codebase read-only and produces a concrete `<brief>` containing target file paths, key code snippets or contracts, verification commands, and explicit `Re-plan if` stop conditions.
 2. **Same-trajectory handoff (`execute` phase)**: Calling `delegate_execution` unlocks file editing and binds the next step to the selected `executor` model via DSH's native `agent.model.select()`. Because both models read from the exact same append-only DSH session log, the Executor sees every file read and tool output already gathered, with zero summary loss.
 3. **Optional read-only verification (`review` phase)**: When a `reviewer` role is configured, `request_review` switches the session into a read-only review phase bounded by `maxReviewSteps` to inspect contracts, concurrency, error handling, and security before concluding.
 
 ```text
-          delegate_execution(plan, executor?, review_cadence?)
+          delegate_execution(brief, executor?, review_cadence?)
   ┌──────┐ ──────────────────────────────────────────────► ┌─────────┐
   │ PLAN │                                                 │ EXECUTE │
   │(R/O) │ ◄────────────────────────────────────────────── │  (R/W)  │
-  └──┬───┘      return_to_lead(reason) / PlanHandback     └────┬────┘
+  └──┬───┘      return_to_lead(report) / PlanHandback     └────┬────┘
      │ ▲                                                        │
-     │ │  return_to_lead(reason)                               │
+     │ │  return_to_lead(report)                                │
      │ │  or PlanHandback                                       │
      ▼ │                                                        │
   ┌────────┐ ◄──────────────────────────────────────────────────┘
@@ -55,7 +55,7 @@ Existing multi-model cost-reduction patterns each break down on long-horizon cod
 
 Users issue ordinary task prompts ("fix the bug in `retry_budget.py` and make tests pass") without naming modes, models, or handoff tools. Transitions are driven automatically by four runtime mechanisms:
 
-- **System-prompt phase policy (`model-orchestrator:policy`)**: Dynamically informs the active model of its current phase, remaining step budget, and available target roles.
+- **Static system-prompt policy (`model-orchestrator:policy`)**: Registered as a strictly static section (independent of `phase`, step count, and `reviewDue`) so prefix KV caches are never invalidated across switches; dynamic transitions and checkpoint notices flow exclusively through append-only tool results and `agent/pre-step` trailing notice messages.
 - **Hard tool gate (`ctx.tools.guard()`)**:
   - In `plan` and `review` phases, mutating tools (`write`, `edit`, `apply_patch`, `str_replace_editor`, `Write`, `Edit`, `MultiEdit` — customizable via `writeTools`) are rejected before execution. Even if the Planner tries to edit files directly, the gate blocks the call and directs it to `delegate_execution`.
   - Whenever `reviewDue` latches in `execute` or `review` phase, **every** tool except `return_to_lead` is rejected, compelling the active model to submit a structured status report.
@@ -94,7 +94,7 @@ dsh plugin --profile web add /absolute/path/to/dsh-model-orchestrator
 DSH automatically loads `$DSH_HOME/cordis.patch.yml` (`~/.dsh/cordis.patch.yml` for all profiles, or `~/.dsh/profiles/web/cordis.patch.yml` for `web` only). Configure your models in `Settings -> Models` (or directly in `cordis.patch.yml`) and add `model-orchestrator`:
 
 ```yaml
-# Disable built-in plan-mode when keeping the default `delegate_execution` tool name
+# Optionally disable built-in plan-mode (its tool is `exit_plan_mode`, so no name collision with `delegate_execution`) to avoid two separate planning flows
 - id: plan-mode
   disabled: true
 
@@ -155,7 +155,7 @@ To change bound models without editing YAML or restarting `dsh web`, use the bui
 - `/orch planner <provider>/<model> [effort]` — switch Planner immediately
 - `/orch executor [tier] <provider>/<model> [effort]` & `/orch default <tier>` — add or switch Executor tiers
 - `/orch reviewer <provider>/<model> [effort] | off` — enable, switch, or disable the Reviewer
-- `/orch cadence <n>` / `/orch phase <plan|execute>` / `/orch reset` — tune cadence, flip phase manually, or restore YAML defaults
+- `/orch cadence <n>` / `/orch phase <lead|plan|execute> [executor]` / `/orch reset` — tune cadence, flip phase manually, or restore YAML defaults
 
 Other plugins can also mutate roles via `await ctx.modelOrchestrator.updateRoles(patch, { agent })`.
 
