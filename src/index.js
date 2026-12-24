@@ -198,20 +198,11 @@ export class ModelOrchestratorController extends Service {
 
   setState(session, nextState, persist = true) {
     this.states.set(session.id, nextState);
-    if (persist && typeof session.append === 'function') {
-      try {
-        session.append(PLAN_EXECUTE_EVENT, toEventPayload(nextState));
-      } catch (err) {
-        if (!this.appendWarned) {
-          this.appendWarned = true;
-          this.ctx.logger?.warn?.(
-            'dsh-model-orchestrator: session.append(%s) unsupported; continuing with in-memory state: %s',
-            PLAN_EXECUTE_EVENT,
-            err?.message ?? err,
-          );
-        }
-      }
-    }
+    // Do NOT append unknown custom events into DSH's strict core session log:
+    // DSH refuses to reload logs containing unknown event types unless stamped `ignorable: true`,
+    // and external plugins should keep their own state out of the core transcript envelope.
+    // Persistence is handled safely in memory (and via the plugin-owned trace/overrides files).
+    void persist;
   }
 
   roleForState(state) {
