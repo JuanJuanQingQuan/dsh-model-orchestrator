@@ -19,6 +19,7 @@
     "src/**/*.js",
     "types/**/*.d.ts",
     "examples/**/*.yml",
+    "docs/**/*.md",
     "README.md"
   ],
   "scripts": {

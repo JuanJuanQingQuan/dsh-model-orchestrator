@@ -22,14 +22,15 @@ export function createInitialState(config) {
 }
 
 /**
- * Resolve requested per-plan review_cadence (0 disables periodic review).
+ * Resolve requested per-plan review_cadence.
+ * Only operator config may set 0 to disable periodic review; model overrides must be >= 1.
  */
 export function resolveCadence(requested, config) {
   if (requested === undefined || requested === null) {
     return config.reviewCadence;
   }
-  if (!Number.isInteger(requested) || requested < 0) {
-    throw new Error('review_cadence must be a non-negative integer');
+  if (!Number.isInteger(requested) || requested <= 0) {
+    throw new Error('review_cadence override must be a positive integer (>= 1)');
   }
   if (requested > config.maxAllowedReviewCadence) {
     return config.maxAllowedReviewCadence;

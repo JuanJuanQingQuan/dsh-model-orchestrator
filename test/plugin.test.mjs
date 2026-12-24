@@ -160,8 +160,9 @@ test('plan_mode_gate enforces read-only in plan phase and full lock on reviewDue
   assert.equal(evaluateToolGate(latched, 'enter_plan_mode', BASE_CONFIG, WRITE_TOOLS), undefined);
 });
 
-test('exit_plan_mode rejects self-reset in execute phase and clamps review_cadence', () => {
+test('exit_plan_mode rejects self-reset, rejects 0 override, and clamps review_cadence', () => {
   const s0 = createInitialState(BASE_CONFIG);
+  assert.throws(() => exitPlanMode(s0, { plan: 'Step 1', reviewCadence: 0 }, BASE_CONFIG), /positive integer/);
   const r1 = exitPlanMode(s0, { plan: 'Step 1', reviewCadence: 999 }, BASE_CONFIG);
   assert.equal(r1.ok, true);
   assert.equal(r1.state.reviewCadence, 50);
@@ -237,6 +238,18 @@ test('extractUsage captures cached_tokens and reasoning_tokens; appendTrace writ
     cacheCreationTokens: null,
     reasoningTokens: 40,
   });
+
+  // Also supports Anthropic-style thinking_tokens
+  const uAnthropic = extractUsage({
+    usage: {
+      input_tokens: 1200,
+      output_tokens: 80,
+      cache_read_input_tokens: 1024,
+      output_tokens_details: { thinking_tokens: 33 },
+    },
+  });
+  assert.equal(uAnthropic.cacheReadTokens, 1024);
+  assert.equal(uAnthropic.reasoningTokens, 33);
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-pe-test-'));
   const traceFile = path.join(tmpDir, 'nested', 'trace.jsonl');

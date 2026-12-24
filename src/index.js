@@ -269,7 +269,7 @@ export class PlanExecuteController extends Service {
       },
       review_cadence: {
         type: 'integer',
-        description: `Optional execution step cadence before forced review checkpoint (0 disables periodic review; default ${this.config.reviewCadence}, max ${this.config.maxAllowedReviewCadence}).`,
+        description: `Optional positive step cadence before forced review checkpoint (1..${this.config.maxAllowedReviewCadence}, default ${this.config.reviewCadence}). Omit unless adjusting budget for task size.`,
       },
     };
     if (executorNames.length > 1) {

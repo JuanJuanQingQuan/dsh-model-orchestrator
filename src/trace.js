@@ -31,7 +31,9 @@ export function extractUsage(event) {
   const cacheCreationTokens = numberOrNull(u.cacheCreationTokens ?? u.cache_creation_input_tokens);
   const reasoningTokens = numberOrNull(
     u.reasoningTokens ??
-    u.completion_tokens_details?.reasoning_tokens,
+    u.thinkingTokens ??
+    u.completion_tokens_details?.reasoning_tokens ??
+    u.output_tokens_details?.thinking_tokens,
   );
   return {
     inputTokens,

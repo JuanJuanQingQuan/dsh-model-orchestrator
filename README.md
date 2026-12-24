@@ -4,6 +4,8 @@ A general-purpose, zero-dependency **shared-trajectory Plan-Execute** model orch
 
 Unlike traditional Plan Mode (write a document once, then execute blindly) or isolated-window Subagents (separate context windows, lossy summaries), this plugin keeps **all participating models on the same append-only session trajectory** and switches between them per `Step` via DSH's native `agent.model.select()` API — supervised by hard tool gates and review checkpoints.
 
+See [docs/DESIGN.md](docs/DESIGN.md)（中文完整技术方案） for the full architecture, automatic zero-prompt switching mechanism, state machine, KV-cache analysis, default DSH setup, and evaluation guide.
+
 ## Features
 
 1. **Multi-model role routing on one shared trajectory (zero vendor hardcoding)**
@@ -21,11 +23,24 @@ Unlike traditional Plan Mode (write a document once, then execute blindly) or is
    - Rejects `exit_plan_mode` while already in `execute` phase and `request_review` while already in `review` phase.
 5. **Durable replay & optional JSONL observability (`tracePath`)**
    - Persists compact `plan-execute/state` events (with safe in-memory fallback) and replays them on resume.
-   - Writes structured JSONL trace records including real `sourceProvider`, `sourceModel`, `activeExecutor`, `calledExitPlan`/`calledEnterPlan`/`calledRequestReview`, and token usage (`cacheReadTokens` / `reasoningTokens`).
+   - Writes structured JSONL trace records including `sourceProvider`, `sourceModel`, `activeExecutor`, `calledExitPlan`/`calledEnterPlan`/`calledRequestReview`, and token usage (`cacheReadTokens` / `reasoningTokens`).
+
+## Default Out-of-the-Box Setup (Zero `--patch` Flags, Zero External Proxy)
+
+1. Install the plugin into your target DSH profile (e.g., `web` or `headless`):
+   ```bash
+   dsh plugin --profile web add /absolute/path/to/dsh-plugin-plan-execute
+   ```
+2. Configure your models in DSH (`Settings -> Models` in Web UI, or in `~/.dsh/cordis.patch.yml`), then add the `plan-execute` config to `~/.dsh/cordis.patch.yml` (global default across all profiles) or `~/.dsh/profiles/web/cordis.patch.yml` (see [examples/plan-execute.patch.yml](examples/plan-execute.patch.yml)).
+3. Verify the composed tree once and start DSH normally:
+   ```bash
+   dsh --profile web --dump-config
+   dsh web
+   ```
+
+> **Note**: Disable built-in `plan-mode` in `cordis.patch.yml` (as shown in [examples/plan-execute.patch.yml](examples/plan-execute.patch.yml)) when keeping the default `exit_plan_mode` tool name, or set a custom `exitToolName`.
 
 ## Configuration
-
-Currently configured via your DSH profile patch YAML (host-only plugin; no Web Settings UI panel yet).
 
 | Field | Required | Default | Description |
 | --- | --- | --- | --- |
@@ -47,20 +62,11 @@ Currently configured via your DSH profile patch YAML (host-only plugin; no Web S
 | `injectGuidance` | No | `true` | Inject concise phase-specific `plan-execute:policy` section |
 | `tracePath` | No | `null` | Optional JSONL ledger path (supports `~/`) |
 
-## Quick Start
+## Protocol & Cost Notes
 
-```bash
-dsh plugin --profile web add /absolute/path/to/dsh-plugin-plan-execute
-dsh --profile web --patch ./examples/plan-execute.patch.yml --dump-config
-dsh --profile web --patch ./examples/plan-execute.patch.yml
-```
-
-> **Note**: Disable built-in `plan-mode` in your patch (as shown in the example) when keeping the default `exit_plan_mode` tool name, or configure a custom `exitToolName`.
-
-## Known Runtime Boundary (`dsh@0.3.x`)
-
-- DSH's `llm/stream` waterfall passes deep-frozen request objects to preserve session-log reconstructability, so this plugin does **not** strip foreign plain-text `reasoning` blocks mid-stream. Cross-model native replay metadata (such as provider tool-call signatures) is managed by your configured DSH LLM adapter or proxy.
-- Adding more models to one session increases cold-start prefill cost (each distinct model maintains its own prefix cache). For most workflows, 2 models (`planner` + `executor`) plus an optional `reviewer` is the sweet spot.
+- **Native cross-model thinking isolation**: DSH's underlying `@earendil-works/pi-ai` automatically strips foreign `thinking` blocks when switching models (`!isSameModel`) while preserving each model's own `thinking` blocks and signatures when control returns. Standard `anthropic-messages` and `openai-completions` / `openai-responses` providers work out of the box with no proxy.
+- **Gemini 3+/4 `thoughtSignature` note**: OpenAI-compatible Gemini gateways carrying non-standard `extra_content.google.thought_signature` fields, or strict Gemini 3+/4 endpoints rejecting unsigned foreign historical tool calls, require adapter/proxy support (e.g., `"skip_thought_signature_validator"` fallback).
+- **Cold-start trade-off**: Each distinct model introduced into a session warms its own prefix cache once. Two models (`planner` + `executor`) plus an optional `reviewer` is the recommended sweet spot.
 
 ## Development & Tests
 
