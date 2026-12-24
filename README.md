@@ -12,6 +12,10 @@ Read the full architecture and design guide: [docs/DESIGN.md](docs/DESIGN.md) | 
 
 ## Architecture
 
+### 1. Phase State Machine & Hard Checkpoints
+
+Every session moves through three explicit phases on a single trajectory, so switching models never spins up a separate sub-window or drops tool history:
+
 ```mermaid
 stateDiagram-v2
     [*] --> LEAD : New session (initSessionWithPlanner)
@@ -27,6 +31,15 @@ stateDiagram-v2
         ReviewDue --> [*] : return_to_lead required (else forced PlanHandback)
     }
 ```
+
+- **`LEAD` (planner)**: Handles exploration, trade-offs, contracts, and core code snippets. Mutating tools are gated when `blockWriteInLead: true` (default) so frontier tokens aren't burned on routine edits.
+- **`EXECUTE` (executor tier)**: Unlocks file edits and runs directed implementation, builds, and tests until finished or a checkpoint trips.
+- **`REVIEW` (optional reviewer)**: Always read-only and capped by `maxReviewSteps` to verify contracts, concurrency, error handling, and security without drifting into edits.
+- **Two-stage supervision (`ReviewDue` → `PlanHandback`)**: Tripping `reviewCadence`, `failureHandbackThreshold`, or a mid-execution user message first locks every tool except `return_to_lead` so the active model reports status; if it ignores the gate and replies with plain text, `PlanHandback` forcibly hands control back to `LEAD`.
+
+### 2. Same-Trajectory Switching & Prefix KV Cache Flow
+
+The diagram below traces a normal user request from start to finish and shows why prefix KV caches stay usable across model switches:
 
 ```mermaid
 sequenceDiagram
@@ -51,6 +64,10 @@ sequenceDiagram
     H->>H: agent.model.select(planner)
     H->>L: Review actual diffs & conclude
 ```
+
+- **Strictly static system prompt**: `model-orchestrator:policy` never interpolates `phase`, step counters, or `reviewDue`. Every dynamic transition enters through append-only tool results or trailing `agent/pre-step` notices, keeping the leading prefix byte-identical.
+- **Zero-prompt UX**: Users ask normal engineering questions without mentioning modes or tools; `ctx.tools.guard()` and `agent.model.select()` drive the handoffs underneath.
+- **Real cost trade-off**: Because providers isolate KV caches per model/endpoint, switching incurs a cold-start prefill on the target model. Orchestration wins when the capability/price gap between `LEAD` and `EXECUTOR` is wide enough (and enough routine steps get offloaded) to outweigh that extra prefill.
 
 ## Highlights
 
