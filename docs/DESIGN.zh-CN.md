@@ -1,0 +1,167 @@
+# 同轨迹多模型编排设计方案
+
+[English](DESIGN.md) | 简体中文
+
+## 长程编码任务的难度分布本来就不均匀
+
+跑一轮完整的多文件研发任务，模型在每一步干的活差别很大：
+
+- **高难度决策只占一两成步数**：顺着调用链定位隐蔽根因、敲定跨模块接口契约、写出核心算法片段，以及测试报错后的边界复查。
+- **常规高 IO 操作占了八九成步数**：读文件、按既定方案改代码、跑编译和单测、看终端输出。随着对话越拉越长，真正烧掉大头输入 Token 的恰恰是中后段这些体力活。
+
+全程绑死旗舰模型，大量常规读写都在付高价；反过来从头到尾用便宜小模型，前期切入点一旦选歪，后面几十轮全在打补丁。
+
+---
+
+## 现有省钱方案卡在哪里
+
+围绕多模型降本，常见做法有三条路，放进长程编码场景都会撞墙：
+
+| 常见做法 | 落地瓶颈 |
+| --- | --- |
+| **入口静态路由** | 任务复杂度会中途漂移。开头第一轮猜不准后面第 30 步会不会冒出并发或兼容坑；只要中途有一步非强模型不可，整场会话就省不下钱。 |
+| **每轮外部路由** | 让轻量分类器顶着十万级上下文猜「下一步难不难」，容错率极低。漏判一次关键决策，后面几十步跟着跑偏；被动分类也无法像强模型那样先把方案理顺、提前压低执行难度。 |
+| **隔离窗口子代理** | 适合互不依赖的并行搜索或日志摸底。一旦把强耦合的多文件改码拆进独立子窗口，每次派活都要重新冷启动 Prefill，跨窗口靠摘要传话还会漏掉现场细节、拉爆总轮次。 |
+
+`dsh-plugin-plan-execute` 面向 **DeepSeek Harness（`dsh@0.3.x`）** 换了一种切法：所有参与模型待在**同一条只追加（append-only）的会话轨迹**里。强模型先在只读态把根因和关键代码拍实，再把同轨迹方向盘交给低成本执行模型跑读写与单测，全程由运行时硬门控盯着，到点或遇错自动拉回强模型复核。
+
+---
+
+## 核心原理
+
+### 把难度聚到前半段，在同一条轨迹上接力
+
+1. **只读前置定方案（`plan` 阶段）**：新会话默认绑定 `planner` 强模型并锁死写文件工具。强模型只能读源码、查上下文，摸清根因后调用 `exit_plan_mode`，把目标文件、关键代码片段、验收命令和止损条件（`Re-plan if`）一次性装进 `<plan>` 交棒。
+2. **同轨迹切模型干体力活（`execute` 阶段）**：`exit_plan_mode` 解开写文件限制，同时调用 DSH 原生 `agent.model.select()`，把下一 `Step` 切到指定的 `executor` 模型。两边共用同一份 DSH 会话日志，执行模型直接看到强模型刚读过的所有文件和工具结果，零摘要折损。
+3. **可选的只读独立终审（`review` 阶段）**：配置了 `reviewer` 角色时，可调用 `request_review` 切入受 `maxReviewSteps` 约束的只读审查阶段，专门核对跨文件契约、并发竞态、异常处理与安全边界。
+
+```text
+          exit_plan_mode(plan, executor?, review_cadence?)
+  ┌──────┐ ──────────────────────────────────────────────► ┌─────────┐
+  │ PLAN │                                                 │ EXECUTE │
+  │(只读)│ ◄────────────────────────────────────────────── │ (可读写)│
+  └──┬───┘      enter_plan_mode(reason) / PlanHandback     └────┬────┘
+     │ ▲                                                        │
+     │ │  enter_plan_mode(reason)                               │
+     │ │  或 PlanHandback                                       │
+     ▼ │                                                        │
+  ┌────────┐ ◄──────────────────────────────────────────────────┘
+  │ REVIEW │          request_review(scope, summary?)
+  │ (只读) │          [配置了 reviewer 角色时启用]
+  └────────┘
+```
+
+### 切换与回收全靠运行时硬门控驱动
+
+使用时只管按平时习惯提业务需求（比如「修好 `retry_budget.py` 的边界 bug 并跑通单测」），不用在提问里提模式名、模型名或交接工具。切换动作由插件内部的运行时机制闭环触发：
+
+- **动态阶段提示（`plan-execute:policy`）**：通过 `ctx.systemPrompt.section()` 按当前状态告知模型所处阶段、剩余步数预算和可切换的目标角色。
+- **工具硬门控（`ctx.tools.guard()`）**：
+  - `plan` 与 `review` 阶段直接拦截写文件工具（默认含 `write`、`edit`、`apply_patch`、`str_replace_editor`、`Write`、`Edit`、`MultiEdit`，支持经 `writeTools` 自定义）。强模型就算想顺手直接改代码也会被拦回，只能走 `exit_plan_mode` 交棒。
+  - `execute` 或 `review` 阶段一旦锁存 `reviewDue`，除 `enter_plan_mode` 外的**全部工具**都会被拒绝，逼当前模型先交出一份包含已完成项、测试结果和卡点的状态报告。
+- **自动锁存 `reviewDue` 的触发条件**：
+  - **步数上限（`reviewCadence`）**：执行阶段默认跑满 `15` 步触发（审查阶段由 `maxReviewSteps` 控制，默认 `8` 步）。运维配置层设 `reviewCadence: 0` 可关闭周期复查；模型调 `exit_plan_mode` 传入的 `review_cadence` 覆盖值则强制要求为正整数（`1..maxAllowedReviewCadence`），防止模型自己把监督门控关掉。
+  - **连续工具失败（`failureHandbackThreshold`）**：执行阶段工具连续报错达阈值（默认 `2` 次）立即锁存；门控自身的拦截和交接工具不计入失败，任一工具成功即归零。
+  - **用户中途插话（`reviewOnUserMessage`）**：默认开启。执行阶段在 `agent/pre-step` 收到用户新消息时立即锁存，先把控制权拉回强模型评估需求变化。
+- **`PlanHandback` 强制接管与防自重置**：
+  - 锁存 `reviewDue` 后，假如执行模型无视门控、不调 `enter_plan_mode` 而直接回复纯文本，`PlanHandback` 会在该步结束时直接调用 `agent.model.select(planner)` 强切回强模型，并塞入 `[plan review]` 复查提醒。
+  - 处于 `execute` 阶段时再次调 `exit_plan_mode`（或处于 `review` 阶段时再次调 `request_review`）会直接报错拒绝，堵死执行模型给自己重置步数预算的口子。
+
+### 历史只追加才能保住前缀缓存
+
+中途切模型省不省钱，取决于切回来那一下能不能命中前序 KV Cache：
+
+1. **历史只追加，工具表固定不变**：对话消息和工具输出全程只往后追加，所有交接工具在插件启动时一次性注册，跨阶段绝不增删工具定义。`Planner → Executor → Planner` 切回强模型时，前序历史跟离开时逐字节一致，只要没超厂商缓存 TTL，首轮就能直接命中旧前缀缓存。
+2. **DSH 原生隔离跨模型思考链**：DSH 底层的 `@earendil-works/pi-ai` 在 `transformMessages` 里按 `provider + api + model` 检查 `isSameModel`：
+   - 切到异构模型（`!isSameModel`）时，自动摘除前序模型的 `thinking` 思考块，下游模型不用替别人的草稿付输入费，也不会学歪格式；
+   - 切回原模型（`isSameModel`）时，逐字节保留它自己早先写下的 `thinking` 块与签名，保证推理连贯和缓存前缀命中。
+3. **控制单会话参与模型的数量**：每往同一会话里多加一个新模型，它第一次接手时都要对当前累积历史做一次冷启动 Prefill。日常开发配 **一强一快两个模型（`planner` + `executor`）** 最划算，强弱单价差越大越省钱；只有涉及并发、契约或安全的高风险改动，才值得再挂第三个只读 `reviewer`。
+
+---
+
+## 怎么接入与使用
+
+DSH 标准 `anthropic-messages`、`openai-completions` 和 `openai-responses` 协议下的模型开箱即用，不需要传命令行 `--patch` 参数，也不需要额外部署外部代理。
+
+### 安装插件
+
+```bash
+dsh plugin --profile web add /absolute/path/to/dsh-plugin-plan-execute
+```
+
+### 在默认配置里声明角色
+
+DSH 启动时会自动加载 `$DSH_HOME/cordis.patch.yml`（即 `~/.dsh/cordis.patch.yml`，对所有 profile 生效；只想对 Web 生效则写进 `~/.dsh/profiles/web/cordis.patch.yml`）。先在 Web 界面 `Settings -> Models`（或直接在 `cordis.patch.yml`）配好模型，再补上 `plan-execute`：
+
+```yaml
+# 保留默认 exit_plan_mode 工具名时，需关掉内置 plan-mode 避免重名冲突
+- id: plan-mode
+  disabled: true
+
+- insert:
+    - id: plan-execute
+      name: dsh-plugin-plan-execute
+      config:
+        planner:
+          provider: my-provider
+          model: strong-planner-model
+          reasoningEffort: high
+        executors:
+          fast:
+            provider: my-provider
+            model: fast-executor-model
+            reasoningEffort: low
+            description: "高频读写、构建与跑单测"
+          standard:
+            provider: my-provider
+            model: balanced-executor-model
+            reasoningEffort: medium
+            description: "多文件常规实现"
+        defaultExecutor: fast
+        # 可选：配置只读审查角色后会自动注册 request_review 工具
+        reviewer:
+          provider: my-provider
+          model: reviewer-model
+          reasoningEffort: medium
+        reviewCadence: 15
+        maxAllowedReviewCadence: 50
+        maxReviewSteps: 8
+        failureHandbackThreshold: 2
+        reviewOnUserMessage: true
+        tracePath: ~/.dsh/plan-execute-trace.jsonl
+```
+
+只有一个执行模型时，也可以不写 `executors`，直接用单数简写 `executor: { provider, model, reasoningEffort? }`。
+
+### 启动验证
+
+先看一眼合并后的配置树确认挂载无误，再正常启动：
+
+```bash
+dsh --profile web --dump-config
+dsh web
+```
+
+跑批处理或自动化评测可直接用 `headless` 模式：
+
+```bash
+dsh headless --permission-mode workspace-write --approval-policy never "修复失败的单元测试"
+```
+
+### 跨协议兼容留意项
+
+- **Anthropic 与 OpenAI 标准协议**：MiniMax、DeepSeek、Claude、OpenAI 等标准接口直连即用。
+- **Gemini 3+/4 的 `thoughtSignature` 校验**：部分套了 OpenAI 兼容壳的网关把签名放在非标字段 `extra_content.google.thought_signature` 里，或者严格校验异构历史 `toolCall` 签名的 Gemini 3+/4 端点，跨模型切换时需要网关或 Adapter 侧补 `"skip_thought_signature_validator"` 兜底。
+
+---
+
+## 上线前用真实账单做同题对比
+
+打开 `tracePath` 后，每次阶段切换、门控拦截和单步完成都会以非阻塞方式写入 JSONL，包含 `sourceProvider`、`sourceModel`、`activeExecutor`、`inputTokens`、`cacheReadTokens`、`outputTokens` 和 `reasoningTokens`。
+
+建议挑 5–10 道真实多文件任务，拿「纯强模型」跟「Plan-Execute 编排」同题跑对比，重点核对四项指标：
+
+- **一次通过率**：不靠人工兜底的编译与测试通过率不能掉；
+- **实际账单金额**：按各模型 `(未缓存输入 × 输入单价) + (cacheReadTokens × 缓存单价) + (outputTokens × 输出单价)` 算真账，别只看总 Token 数；
+- **强模型回切缓存命中率**：看每次 `enter_plan_mode` 切回强模型首轮的 `cacheReadTokens / (inputTokens + cacheReadTokens)`；
+- **门控触发分布**：统计 `plan_mode_gate_denied`、`review_due_latched` 与 `plan_handback` 频次，据此把 `reviewCadence` 调到贴合自家仓库复杂度的步数。
