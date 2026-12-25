@@ -452,6 +452,83 @@ export function toEventPayload(state: ModelOrchestratorState): Omit<ModelOrchest
   };
 }
 
+function parseToolArguments(raw: unknown): Record<string, unknown> | null {
+  if (!raw) return null;
+  if (typeof raw === 'object' && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>;
+  }
+  if (typeof raw === 'string') {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function inspectReplayAssistantHandoffs(
+  event: Record<string, unknown>,
+  config: ResolvedModelOrchestratorConfig,
+): { calledEnterPlan: boolean; calledExitPlan: boolean; calledRequestReview: boolean } {
+  const data = (event.data ?? null) as Record<string, unknown> | null;
+  const msg = (data?.message ?? event.message ?? null) as Record<string, unknown> | null;
+  const content = msg?.content ?? event.content;
+  if (!Array.isArray(content)) {
+    return { calledEnterPlan: false, calledExitPlan: false, calledRequestReview: false };
+  }
+  let calledEnterPlan = false;
+  let calledExitPlan = false;
+  let calledRequestReview = false;
+  for (const block of content) {
+    if (!block || typeof block !== 'object') continue;
+    const b = block as Record<string, unknown>;
+    if (b.type !== 'tool-call') continue;
+    if (b.name === config.enterToolName) calledEnterPlan = true;
+    if (b.name === config.exitToolName) calledExitPlan = true;
+    if (config.reviewer && b.name === config.reviewToolName) calledRequestReview = true;
+  }
+  return { calledEnterPlan, calledExitPlan, calledRequestReview };
+}
+
+/**
+ * Determine whether a session already has orchestration-relevant transcript history
+ * (either legacy `model-orchestrator/state` events or native DSH 0.3.x turn events).
+ */
+export function hasSessionHistory(
+  events: unknown,
+  config: ResolvedModelOrchestratorConfig,
+): boolean {
+  if (!Array.isArray(events)) return false;
+  for (const rawEvent of events) {
+    if (!rawEvent || typeof rawEvent !== 'object') continue;
+    const event = rawEvent as Record<string, unknown>;
+    if (event.type === PLAN_EXECUTE_EVENT || event.type === 'assistant/message') {
+      return true;
+    }
+    if (event.type === 'tool/call') {
+      const data = (event.data ?? event) as Record<string, unknown>;
+      const name = data.name;
+      if (
+        name === config.exitToolName ||
+        name === config.enterToolName ||
+        (config.reviewer && name === config.reviewToolName)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Reconstruct session phase and counters from transcript events on resume.
+ * Supports both legacy `model-orchestrator/state` snapshots and native DSH 0.3.x
+ * `tool/call` + `assistant/message` events without writing custom events into the log.
+ */
 export function replayStateFromEvents(
   events: unknown,
   config: ResolvedModelOrchestratorConfig,
@@ -461,43 +538,79 @@ export function replayStateFromEvents(
   for (const rawEvent of events) {
     if (!rawEvent || typeof rawEvent !== 'object') continue;
     const event = rawEvent as Record<string, unknown>;
-    if (event.type !== PLAN_EXECUTE_EVENT) continue;
-    const p = (event.payload ?? event.data ?? event) as Record<string, unknown>;
-    if (!p || (p.phase !== 'plan' && p.phase !== 'execute' && p.phase !== 'review')) continue;
-    const activeExecutor =
-      typeof p.activeExecutor === 'string' && Object.hasOwn(config.executors, p.activeExecutor)
-        ? p.activeExecutor
-        : null;
-    state = {
-      ...state,
-      phase: p.phase,
-      activeExecutor,
-      execInvocations:
-        typeof p.execInvocations === 'number' && Number.isInteger(p.execInvocations) && p.execInvocations >= 0
-          ? p.execInvocations
-          : 0,
-      reviewInvocations:
-        typeof p.reviewInvocations === 'number' && Number.isInteger(p.reviewInvocations) && p.reviewInvocations >= 0
-          ? p.reviewInvocations
-          : 0,
-      reviewCadence:
-        typeof p.reviewCadence === 'number' && Number.isInteger(p.reviewCadence) && p.reviewCadence >= 0
-          ? Math.min(p.reviewCadence, config.maxAllowedReviewCadence)
-          : config.reviewCadence,
-      reviewDue: Boolean(p.reviewDue),
-      reviewDueReason: typeof p.reviewDueReason === 'string' ? p.reviewDueReason : null,
-      consecutiveFailures:
-        typeof p.consecutiveFailures === 'number' &&
-        Number.isInteger(p.consecutiveFailures) &&
-        p.consecutiveFailures >= 0
-          ? p.consecutiveFailures
-          : 0,
-      switchCount:
-        typeof p.switchCount === 'number' && Number.isInteger(p.switchCount) && p.switchCount >= 0
-          ? p.switchCount
-          : state.switchCount,
-      lastReason: typeof p.lastReason === 'string' ? p.lastReason : null,
-    };
+    if (event.type === PLAN_EXECUTE_EVENT) {
+      const p = (event.payload ?? event.data ?? event) as Record<string, unknown>;
+      if (!p || (p.phase !== 'plan' && p.phase !== 'execute' && p.phase !== 'review')) continue;
+      const activeExecutor =
+        typeof p.activeExecutor === 'string' && Object.hasOwn(config.executors, p.activeExecutor)
+          ? p.activeExecutor
+          : null;
+      state = {
+        ...state,
+        phase: p.phase,
+        activeExecutor,
+        execInvocations:
+          typeof p.execInvocations === 'number' && Number.isInteger(p.execInvocations) && p.execInvocations >= 0
+            ? p.execInvocations
+            : 0,
+        reviewInvocations:
+          typeof p.reviewInvocations === 'number' && Number.isInteger(p.reviewInvocations) && p.reviewInvocations >= 0
+            ? p.reviewInvocations
+            : 0,
+        reviewCadence:
+          typeof p.reviewCadence === 'number' && Number.isInteger(p.reviewCadence) && p.reviewCadence >= 0
+            ? Math.min(p.reviewCadence, config.maxAllowedReviewCadence)
+            : config.reviewCadence,
+        reviewDue: Boolean(p.reviewDue),
+        reviewDueReason: typeof p.reviewDueReason === 'string' ? p.reviewDueReason : null,
+        consecutiveFailures:
+          typeof p.consecutiveFailures === 'number' &&
+          Number.isInteger(p.consecutiveFailures) &&
+          p.consecutiveFailures >= 0
+            ? p.consecutiveFailures
+            : 0,
+        switchCount:
+          typeof p.switchCount === 'number' && Number.isInteger(p.switchCount) && p.switchCount >= 0
+            ? p.switchCount
+            : state.switchCount,
+        lastReason: typeof p.lastReason === 'string' ? p.lastReason : null,
+      };
+      continue;
+    }
+
+    if (event.type === 'assistant/message') {
+      const calls = inspectReplayAssistantHandoffs(event, config);
+      const stepOutcome = onAssistantStepCompleted(state, calls, config);
+      state = { ...stepOutcome.state, pendingNotice: null };
+      continue;
+    }
+
+    if (event.type === 'tool/call') {
+      const data = (event.data ?? event) as Record<string, unknown>;
+      const name = data.name;
+      const args = parseToolArguments(data.arguments);
+      if (name === config.exitToolName) {
+        const execArg = typeof args?.executor === 'string' && Object.hasOwn(config.executors, args.executor)
+          ? args.executor
+          : undefined;
+        const rawCadence = args?.review_cadence;
+        const cadenceArg = typeof rawCadence === 'number' && Number.isInteger(rawCadence) && rawCadence > 0
+          ? rawCadence
+          : undefined;
+        const brief = typeof args?.brief === 'string' && args.brief.trim() ? args.brief : '(replayed)';
+        const res = exitPlanMode(state, { plan: brief, executor: execArg, reviewCadence: cadenceArg }, config);
+        if (res.ok) state = res.state;
+      } else if (config.reviewer && name === config.reviewToolName) {
+        const scope = typeof args?.scope === 'string' && args.scope.trim() ? args.scope : '(replayed)';
+        const summary = typeof args?.summary === 'string' ? args.summary : undefined;
+        const res = requestReview(state, { scope, summary }, config);
+        if (res.ok) state = res.state;
+      } else if (name === config.enterToolName) {
+        const report = typeof args?.report === 'string' && args.report.trim() ? args.report : '(replayed)';
+        const res = enterPlanMode(state, { reason: report }, config);
+        if (res.ok) state = res.state;
+      }
+    }
   }
   return state;
 }

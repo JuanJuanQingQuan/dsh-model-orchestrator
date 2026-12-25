@@ -44,9 +44,9 @@ For the phase state machine, prefix KV cache sequence diagram, and intelligence-
 - **Same-trajectory model switching (vendor-agnostic)**: Works with any provider and model configured in DSH. Both models share one append-only session history with a static tool catalog, avoiding isolated-subagent summary loss and preserving prefix KV caches.
 - **Zero-prompt automatic handoffs**: Users write normal task prompts. Sessions start in read-only `plan` mode; mutating tools are blocked by `ctx.tools.guard()`, guiding the Planner to investigate first and hand off a concrete `<brief>` via `delegate_execution`.
 - **Hard supervision checkpoints (`reviewDue` + `PlanHandback`)**: Execution automatically latches a review checkpoint when hitting `reviewCadence` (default `15` steps), `failureHandbackThreshold` (default `2` consecutive tool errors), or new user input. Once latched, all tools except `return_to_lead` are refused; if the model replies with plain text instead, `PlanHandback` forcibly returns control to the Planner.
-- **Named multi-executor tiers & optional reviewer**: Configure a single `executor` or a map of named `executors` (e.g., `fast`, `standard`), plus an optional read-only `reviewer` (`request_review`).
+- **Named multi-executor tiers, optional reviewer & explicit per-role `reasoningEffort`**: Configure a single `executor` or named `executors` (e.g., `fast`, `light`), plus an optional read-only `reviewer` (`request_review`). Setting explicit `reasoningEffort` per role is strongly recommended (when a dedicated `reviewer` is enabled, pairing a fast `low`/`medium` `planner` with a `high` `reviewer` prevents runaway single-step thinking timeouts and eliminates duplicate Lead/Reviewer reasoning). Both startup checks and `/orch` validate `reasoningEffort` against model catalogs.
 - **Hot-swap models without restarting (`/orch` slash command)**: Inspect or switch `planner`, `executors`, `reviewer`, `reviewCadence`, or active session phase directly from the DSH Web/TUI chat input box with zero LLM token cost, persisted automatically to `$DSH_HOME/orchestrator-overrides.json`.
-- **In-memory state & JSONL cost ledger**: Keeps active phase state in memory (without appending unknown custom events to DSH's strict session log), replays legacy `model-orchestrator/state` events if present, and optionally logs per-step token and cache-read metrics to `tracePath`.
+- **Native transcript replay & rich JSONL telemetry**: Keeps active phase state in memory (without appending unknown custom events to DSH's strict session log), reconstructs phase/step state on resume directly from native DSH 0.3.x `tool/call` and `assistant/message` events (while retaining legacy `model-orchestrator/state` replay), and logs per-step `reasoningEffort`, `stepDurationMs`, `switchedFrom`, `cacheHitRatio`, and token usage to `tracePath` (summarized live in `/orch status`).
 
 ## Let Your Agent Install It
 
@@ -68,6 +68,8 @@ npm run build
 dsh plugin --profile web add /absolute/path/to/dsh-model-orchestrator
 ```
 
+> If `dsh plugin add` fails with `ERR_PNPM_ADDING_TO_ROOT` on workspace-backed profiles, point `cordis.patch.yml` directly at `/absolute/path/to/dsh-model-orchestrator/dist/index.js` and symlink the host DSH `node_modules/@deepseek-ai` directory into the plugin's `node_modules/@deepseek-ai`. See [AGENT_INSTALL.md](AGENT_INSTALL.md).
+
 ### 2. Add to `~/.dsh/cordis.patch.yml`
 
 DSH loads `~/.dsh/cordis.patch.yml` automatically across profiles (or use `~/.dsh/profiles/web/cordis.patch.yml` for `web` only). Configure your models in `Settings -> Models` or `cordis.patch.yml`, then enable `model-orchestrator` (see [examples/model-orchestrator.patch.yml](examples/model-orchestrator.patch.yml)):
@@ -84,20 +86,27 @@ DSH loads `~/.dsh/cordis.patch.yml` automatically across profiles (or use `~/.ds
         planner:
           provider: <your-planner-provider>
           model: <your-planner-model>
-          reasoningEffort: high
+          # Explicit reasoningEffort avoids unbounded single-step thinking; with a dedicated reviewer, low/medium keeps Lead fast and non-duplicative
+          reasoningEffort: low
         executors:
           fast:
             provider: <your-fast-executor-provider>
             model: <your-fast-executor-model>
+            reasoningEffort: high
+            description: "primary high-throughput coding, scans, builds, and tests"
+          light:
+            provider: <your-light-executor-provider>
+            model: <your-light-executor-model>
             reasoningEffort: low
-            description: "high-IO edits, builds, and test runs"
-          standard:
-            provider: <your-executor-provider>
-            model: <your-executor-model>
-            reasoningEffort: medium
-            description: "multi-file implementation"
+            description: "lightweight scoped edits and log extraction"
         defaultExecutor: fast
+        reviewer:
+          provider: <your-reviewer-provider>
+          model: <your-reviewer-model>
+          reasoningEffort: high
+          description: "read-only deep review (contracts, logic, concurrency, security)"
         reviewCadence: 15
+        maxReviewSteps: 8
         failureHandbackThreshold: 2
         reviewOnUserMessage: true
         tracePath: ~/.dsh/orchestrator-trace.jsonl
@@ -109,6 +118,9 @@ For a single executor, pass `executor: { provider, model, reasoningEffort? }` in
 
 ```bash
 dsh --profile web --dump-config
+# Note: --dump-config validates YAML merging only and does NOT import plugin modules.
+# Run a 1-step smoke check to confirm zero "failed to import" warnings and a `session_init` row in tracePath:
+dsh --profile headless --json "Reply OK only."
 dsh web
 ```
 
