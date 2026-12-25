@@ -44,8 +44,8 @@ flowchart TB
 - **同轨迹无损接力，不挑厂商**：支持 DSH 里配置的任意模型组合。所有角色共用同一条会话历史与静态工具表，既避开了独立子窗口的摘要丢细节问题，又能保住各自的前缀 KV Cache。
 - **用户照常提问，后台自动切换**：无需在提问里写任何模式名或工具名。新会话默认落在只读 `plan` 态，写文件工具被 `ctx.tools.guard()` 硬拦截；强模型看完源码后自然调用 `delegate_execution` 附带 `<brief>` 交棒给执行模型。
 - **硬门控防跑偏（`reviewDue` + `PlanHandback`）**：执行步数触达 `reviewCadence`（默认 `15` 步）、工具连续报错达 `failureHandbackThreshold`（默认 `2` 次）或用户中途插话时，自动锁死除 `return_to_lead` 外的全部工具要求汇报；假如模型无视门控只回纯文本，`PlanHandback` 会直接强切回强模型。
-- **支持多档执行模型与只读审查员**：可配单个 `executor`，也可配 `executors` 按任务轻重选档位，还可加配只读 `reviewer`（自动注册 `request_review`）。
-- **内存态维护，账单可追踪**：当前阶段状态仅在内存维护（不向 DSH 核心会话日志写入未知自定义事件），兼容重放历史已有的 `model-orchestrator/state` 事件；开启 `tracePath` 可将每次切换、门控拦截及输入/缓存命中/输出/思考 Token 写入 JSONL。
+- **支持多档执行模型、只读审查员与角色级 `reasoningEffort` 分档**：可配单个 `executor`，也可配 `executors` 按任务轻重选档位，还可加配只读 `reviewer`（自动注册 `request_review`）。建议为每个角色显式指定 `reasoningEffort`（尤其是配置了深度 `reviewer` 时，让 `planner` 跑轻量快调度档 `low`/`medium`、`reviewer` 跑 `high`，既避免单步无上限长思考撞流空闲超时，也从根源消除 LEAD 与 REVIEWER 重复深度推理），启动期与 `/orch` 热换均会按模型目录校验 `reasoningEffort` 合法性。
+- **零日志污染原生重放 & 全链路观测账本**：当前阶段状态仅在内存维护（不向 DSH 核心会话日志写入未知自定义事件），会话 Resume 时直接从 DSH 0.3.x 原生 `tool/call` 与 `assistant/message` 事件无损还原阶段、步数与模型选择（向下兼容旧 `model-orchestrator/state` 事件）；开启 `tracePath` 后自动记录每次切换、门控拦截及每步的 `reasoningEffort`、`stepDurationMs`、`switchedFrom`、`cacheHitRatio` 与 Token 明细，并在 `/orch status` 实时汇总。
 
 ## 让 Agent 自主安装与适配
 
@@ -67,6 +67,8 @@ npm run build
 dsh plugin --profile web add /absolute/path/to/dsh-model-orchestrator
 ```
 
+> 若目标 profile 包含 `pnpm-workspace.yaml` 导致 `dsh plugin add` 报 `ERR_PNPM_ADDING_TO_ROOT`，可直接把构建目录挂入 `cordis.patch.yml`（`name: /absolute/path/to/dsh-model-orchestrator/dist/index.js`），并将 DSH 宿主的 `node_modules/@deepseek-ai` 软链到插件 `node_modules/@deepseek-ai` 下，详见 [AGENT_INSTALL.md](AGENT_INSTALL.md)。
+
 ### 写入默认配置 `~/.dsh/cordis.patch.yml`
 
 DSH 启动时会自动读取 `~/.dsh/cordis.patch.yml`（全局生效；只对 Web 生效则写入 `~/.dsh/profiles/web/cordis.patch.yml`）。先在 Web 界面 `Settings -> Models` 或配置文件里填好模型，再启用 `model-orchestrator`（完整示例见 [examples/model-orchestrator.patch.yml](examples/model-orchestrator.patch.yml)）：
@@ -83,20 +85,27 @@ DSH 启动时会自动读取 `~/.dsh/cordis.patch.yml`（全局生效；只对 W
         planner:
           provider: <your-planner-provider>
           model: <your-planner-model>
-          reasoningEffort: high
+          # 建议显式配置思考档位；若同时配了深度 reviewer，planner 用 low/medium 可避免单步超长思考与重复审查
+          reasoningEffort: low
         executors:
           fast:
             provider: <your-fast-executor-provider>
             model: <your-fast-executor-model>
+            reasoningEffort: high
+            description: "主力高频编码、批量读取、构建与单测执行"
+          light:
+            provider: <your-light-executor-provider>
+            model: <your-light-executor-model>
             reasoningEffort: low
-            description: "高频读写、构建与单测执行"
-          standard:
-            provider: <your-executor-provider>
-            model: <your-executor-model>
-            reasoningEffort: medium
-            description: "多文件常规实现"
+            description: "轻量快速局部修改与日志提取"
         defaultExecutor: fast
+        reviewer:
+          provider: <your-reviewer-provider>
+          model: <your-reviewer-model>
+          reasoningEffort: high
+          description: "只读深度审查（契约、逻辑、并发与安全 P0-P2）"
         reviewCadence: 15
+        maxReviewSteps: 8
         failureHandbackThreshold: 2
         reviewOnUserMessage: true
         tracePath: ~/.dsh/orchestrator-trace.jsonl
@@ -108,6 +117,9 @@ DSH 启动时会自动读取 `~/.dsh/cordis.patch.yml`（全局生效；只对 W
 
 ```bash
 dsh --profile web --dump-config
+# 注意：--dump-config 只校验 YAML 合并，不会实际 import 插件代码。
+# 建议再跑一次单步无副作用校验，确认无 "failed to import" 警告且 tracePath 已写入 session_init：
+dsh --profile headless --json "Reply OK only."
 dsh web
 ```
 

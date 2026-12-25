@@ -12,10 +12,12 @@ import {
 } from '../src/config.js';
 import {
   parseRoleSpec,
+  formatStatusReport,
   handleSlashCommand,
   loadOverridesFile,
   saveOverridesFile,
   removeOverridesFile,
+  validateRoleAgainstCatalog,
   type CommandControllerSurface,
 } from '../src/commands.js';
 import {
@@ -28,6 +30,7 @@ import {
   onToolOutcome,
   evaluateToolGate,
   consumePendingNotice,
+  hasSessionHistory,
   replayStateFromEvents,
   toEventPayload,
 } from '../src/state.js';
@@ -427,4 +430,100 @@ test('runtime /orch slash command hot-swaps models, validates catalog, persists 
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('hasSessionHistory and replayStateFromEvents reconstruct native DSH 0.3.x handoff transcripts', () => {
+  const nativeEvents = [
+    { type: 'session', id: 's-native' },
+    {
+      type: 'assistant/message',
+      data: {
+        message: {
+          content: [{ type: 'tool-call', name: 'delegate_execution', arguments: '{"brief":"step 1","executor":"fast","review_cadence":3}' }],
+        },
+      },
+    },
+    {
+      type: 'tool/call',
+      data: {
+        name: 'delegate_execution',
+        arguments: JSON.stringify({ brief: 'step 1', executor: 'fast', review_cadence: 3 }),
+      },
+    },
+    { type: 'assistant/message', data: { message: { content: [{ type: 'tool-call', name: 'read' }] } } },
+    { type: 'assistant/message', data: { message: { content: [{ type: 'tool-call', name: 'edit' }] } } },
+  ];
+
+  assert.equal(hasSessionHistory([{ type: 'session' }], MULTI_CONFIG), false);
+  assert.equal(hasSessionHistory(nativeEvents, MULTI_CONFIG), true);
+
+  const inExec = replayStateFromEvents(nativeEvents, MULTI_CONFIG);
+  assert.equal(inExec.phase, 'execute');
+  assert.equal(inExec.activeExecutor, 'fast');
+  assert.equal(inExec.execInvocations, 2);
+  assert.equal(inExec.reviewCadence, 3);
+  assert.equal(inExec.reviewDue, false);
+
+  const afterReviewHandoff = replayStateFromEvents(
+    [
+      ...nativeEvents,
+      { type: 'tool/call', data: { name: 'request_review', arguments: JSON.stringify({ scope: 'a.ts' }) } },
+      { type: 'assistant/message', data: { message: { content: [{ type: 'tool-call', name: 'read' }] } } },
+    ],
+    MULTI_CONFIG,
+  );
+  assert.equal(afterReviewHandoff.phase, 'review');
+  assert.equal(afterReviewHandoff.reviewInvocations, 1);
+
+  const afterReturn = replayStateFromEvents(
+    [
+      ...nativeEvents,
+      { type: 'tool/call', data: { name: 'return_to_lead', arguments: JSON.stringify({ report: 'done' }) } },
+    ],
+    MULTI_CONFIG,
+  );
+  assert.equal(afterReturn.phase, 'plan');
+  assert.equal(afterReturn.activeExecutor, null);
+});
+
+test('validateRoleAgainstCatalog rejects unsupported reasoningEffort and formatStatusReport shows session metrics', async () => {
+  const ctx: any = {
+    llm: {
+      listProviders: () => [{ id: 'p1' }],
+      listModels: async () => [
+        { id: 'm-carbon', reasoningEfforts: { low: 'low', medium: 'medium', high: 'high' } },
+      ],
+      isModelInCatalog: async (_p: string, m: string) => m === 'm-carbon',
+    },
+  };
+
+  await validateRoleAgainstCatalog(ctx, { provider: 'p1', model: 'm-carbon', reasoningEffort: 'low' });
+  await assert.rejects(
+    () => validateRoleAgainstCatalog(ctx, { provider: 'p1', model: 'm-carbon', reasoningEffort: 'minimal' }),
+    /reasoningEffort "minimal" is not supported by p1\/m-carbon/,
+  );
+
+  const cfg = resolveConfig({
+    planner: { provider: 'p1', model: 'm-carbon', reasoningEffort: 'low' },
+    executor: { provider: 'p1', model: 'm-carbon', reasoningEffort: 'high' },
+  });
+  const st = createInitialState(cfg);
+  const surface: CommandControllerSurface = {
+    ctx,
+    config: cfg,
+    overridesFilePath: null,
+    getState: () => st,
+    getSessionMetrics: () => ({
+      steps: 4,
+      totalDurationMs: 12500,
+      totalUncachedInputTokens: 20000,
+      totalCacheReadTokens: 80000,
+      totalOutputTokens: 1500,
+    }),
+    updateRoles: async () => cfg,
+    resetRoles: async () => cfg,
+    switchSessionPhase: () => cfg.planner,
+  };
+  const report = formatStatusReport(surface, 's-metrics', 'orch');
+  assert.match(report, /Metrics : steps=4, llmTime=12\.5s, cacheHit=80\.0%, out=1500/);
 });

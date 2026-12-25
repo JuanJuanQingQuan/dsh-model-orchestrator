@@ -14,11 +14,20 @@ export interface AgentLike {
   model: { select: (selection: unknown) => void };
 }
 
+export interface SessionMetricsSnapshot {
+  steps: number;
+  totalDurationMs: number;
+  totalUncachedInputTokens: number;
+  totalCacheReadTokens: number;
+  totalOutputTokens: number;
+}
+
 export interface CommandControllerSurface {
   readonly ctx: ContextLike;
   readonly config: ResolvedModelOrchestratorConfig;
   readonly overridesFilePath: string | null;
   getState(sessionId: string): ModelOrchestratorState;
+  getSessionMetrics?(sessionId: string): SessionMetricsSnapshot | null;
   updateRoles(
     patch: RoleOverridePatch,
     options?: { agent?: AgentLike | null; persist?: boolean },
@@ -123,6 +132,14 @@ export function formatStatusReport(
     lines.push(
       `Session phase: ${st.phase.toUpperCase()}${phaseExtra}${st.reviewDue ? ` [reviewDue: ${st.reviewDueReason}]` : ''} | switches: ${st.switchCount}`,
     );
+    const metrics = sessionId ? controller.getSessionMetrics?.(sessionId) : null;
+    if (metrics && metrics.steps > 0) {
+      const totalIn = metrics.totalUncachedInputTokens + metrics.totalCacheReadTokens;
+      const hitStr = totalIn > 0 ? `${((metrics.totalCacheReadTokens / totalIn) * 100).toFixed(1)}%` : 'n/a';
+      lines.push(
+        `Metrics : steps=${metrics.steps}, llmTime=${(metrics.totalDurationMs / 1000).toFixed(1)}s, cacheHit=${hitStr}, out=${metrics.totalOutputTokens}`,
+      );
+    }
   }
 
   lines.push(`Planner : ${formatRole(cfg.planner)}`);
@@ -183,12 +200,39 @@ async function listAvailableModelsText(ctx: ContextLike): Promise<string> {
   return lines.join('\n');
 }
 
+type CatalogModelEntry =
+  | {
+      id?: string;
+      model?: string;
+      name?: string;
+      reasoningEfforts?: Record<string, unknown> | readonly string[];
+      reasoning?: { efforts?: readonly string[] } | boolean;
+    }
+  | string;
+
+function extractSupportedEfforts(entry: CatalogModelEntry | undefined): string[] | null {
+  if (!entry || typeof entry === 'string') return null;
+  if (Array.isArray(entry.reasoningEfforts)) {
+    const list = entry.reasoningEfforts.filter((v): v is string => typeof v === 'string' && v.length > 0);
+    return list.length > 0 ? list : null;
+  }
+  if (entry.reasoningEfforts && typeof entry.reasoningEfforts === 'object') {
+    const keys = Object.keys(entry.reasoningEfforts).filter((k) => k.length > 0);
+    return keys.length > 0 ? keys : null;
+  }
+  if (entry.reasoning && typeof entry.reasoning === 'object' && Array.isArray(entry.reasoning.efforts)) {
+    const list = entry.reasoning.efforts.filter((v): v is string => typeof v === 'string' && v.length > 0);
+    return list.length > 0 ? list : null;
+  }
+  return null;
+}
+
 /**
- * Validate a role update against `ctx.llm` when mounted.
+ * Validate a role binding (provider, model, and optional reasoningEffort) against `ctx.llm` when mounted.
  * Skips catalog rejection for providers that advertise no catalog models so custom
  * passthrough routes remain configurable without failing prematurely.
  */
-async function validateModelIfPossible(ctx: ContextLike, role: ModelRoleConfig): Promise<void> {
+export async function validateRoleAgainstCatalog(ctx: ContextLike, role: ModelRoleConfig): Promise<void> {
   const llm = getLlmService(ctx);
   if (!llm || typeof llm.listProviders !== 'function') return;
   const providers = llm.listProviders();
@@ -198,15 +242,15 @@ async function validateModelIfPossible(ctx: ContextLike, role: ModelRoleConfig):
     const ids = providers.map((p) => (typeof p === 'string' ? p : (p.id ?? String(p)))).join(', ');
     throw new Error(`Provider "${role.provider}" is not registered (available: ${ids})`);
   }
-  if (typeof llm.isModelInCatalog === 'function') {
-    let models: Array<{ id?: string; model?: string; name?: string } | string> = [];
-    try {
-      models = (await llm.listModels?.(role.provider)) ?? [];
-    } catch {
-      models = [];
-    }
-    // Only enforce catalog membership when the provider actually advertises a non-empty catalog.
-    if (Array.isArray(models) && models.length > 0) {
+  let models: CatalogModelEntry[] = [];
+  try {
+    models = (await llm.listModels?.(role.provider)) ?? [];
+  } catch {
+    models = [];
+  }
+  // Only enforce catalog membership when the provider actually advertises a non-empty catalog.
+  if (Array.isArray(models) && models.length > 0) {
+    if (typeof llm.isModelInCatalog === 'function') {
       const inCatalog = await llm.isModelInCatalog(role.provider, role.model);
       if (!inCatalog) {
         const sample = models
@@ -218,7 +262,20 @@ async function validateModelIfPossible(ctx: ContextLike, role: ModelRoleConfig):
         );
       }
     }
+    if (role.reasoningEffort) {
+      const matched = models.find((m) => (typeof m === 'string' ? m : (m.id ?? m.model)) === role.model);
+      const supportedEfforts = extractSupportedEfforts(matched);
+      if (supportedEfforts && !supportedEfforts.includes(role.reasoningEffort)) {
+        throw new Error(
+          `reasoningEffort "${role.reasoningEffort}" is not supported by ${role.provider}/${role.model} (supported: ${supportedEfforts.join(', ')})`,
+        );
+      }
+    }
   }
+}
+
+async function validateModelIfPossible(ctx: ContextLike, role: ModelRoleConfig): Promise<void> {
+  return validateRoleAgainstCatalog(ctx, role);
 }
 
 /**
