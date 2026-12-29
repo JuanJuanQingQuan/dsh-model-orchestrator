@@ -2244,6 +2244,20 @@ function ChevronIcon(props: { open: boolean }): any {
                       },
                       t('executors.addSubmit'),
                     ),
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'dmo-btn',
+                        disabled: busy,
+                        onClick: () => {
+                          setAddOpen(false);
+                          setAddName('');
+                          setAddDraft(emptyRoleDraft());
+                        },
+                      },
+                      t('executors.cancel'),
+                    ),
                   ),
                 )
               : null,
