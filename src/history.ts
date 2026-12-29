@@ -36,6 +36,11 @@ export interface HandoffRecord {
   reason: string | null;
 }
 
+export interface ToolCallDetail {
+  name: string;
+  argsPreview: string | null;
+}
+
 export interface StepRecord {
   index: number;
   seq: number | null;
@@ -54,6 +59,10 @@ export interface StepRecord {
   cacheHitRatio: number | null;
   gateDeniedTools: string[];
   handoffTool: string | null;
+  toolCalls: string[];
+  toolCallDetails: ToolCallDetail[];
+  textPreview: string | null;
+  fullText: string | null;
 }
 
 export interface SessionOrchestrationSnapshot {
@@ -93,6 +102,25 @@ export interface TraceRecentEvent {
   toolName: string | null;
 }
 
+export interface TraceSessionSummary {
+  sessionId: string;
+  firstTs: string | null;
+  lastTs: string | null;
+  steps: number;
+  switches: number;
+  gateDenials: number;
+  planHandbacks: number;
+  durationMs: number;
+  uncachedInputTokens: number;
+  cacheReadTokens: number;
+  outputTokens: number;
+  cacheHitRatio: number | null;
+  models: string[];
+  latestEvent: string | null;
+  latestPhase: string | null;
+  events: TraceRecentEvent[];
+}
+
 export interface GlobalTraceSummary {
   status: 'ok' | 'unconfigured' | 'missing' | 'error';
   tracePath: string | null;
@@ -109,6 +137,7 @@ export interface GlobalTraceSummary {
   totalOutputTokens: number;
   overallCacheHitRatio: number | null;
   byModel: TraceModelAggregate[];
+  bySession: TraceSessionSummary[];
   recentEvents: TraceRecentEvent[];
   errorMessage?: string;
 }
@@ -140,28 +169,89 @@ function extractCallId(record: Record<string, unknown>): string | null {
   return null;
 }
 
+function compactTextPreview(raw: string, maxChars = 140): string | null {
+  const normalized = raw.replace(/```[\s\S]*?```/g, ' [code] ').replace(/\s+/g, ' ').trim();
+  if (!normalized) return null;
+  return normalized.length > maxChars ? normalized.slice(0, maxChars - 1) + '…' : normalized;
+}
+
+function formatToolArgsPreview(raw: unknown, maxChars = 600): string | null {
+  if (raw === undefined || raw === null) return null;
+  let str: string;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    try {
+      str = JSON.stringify(JSON.parse(trimmed), null, 2);
+    } catch {
+      str = trimmed;
+    }
+  } else if (typeof raw === 'object') {
+    try {
+      str = JSON.stringify(raw, null, 2);
+    } catch {
+      str = String(raw);
+    }
+  } else {
+    str = String(raw);
+  }
+  return str.length > maxChars ? str.slice(0, maxChars - 1) + '…' : str;
+}
+
 function inspectAssistantHandoffs(
   event: Record<string, unknown>,
   config: ResolvedModelOrchestratorConfig,
   toolCallNames: Map<string, string>,
-): { calledEnterPlan: boolean; calledExitPlan: boolean; calledRequestReview: boolean; handoffTool: string | null } {
+): {
+  calledEnterPlan: boolean;
+  calledExitPlan: boolean;
+  calledRequestReview: boolean;
+  handoffTool: string | null;
+  toolCalls: string[];
+  toolCallDetails: ToolCallDetail[];
+  textPreview: string | null;
+  fullText: string | null;
+} {
   const data = (event.data ?? null) as Record<string, unknown> | null;
   const msg = (data?.message ?? event.message ?? null) as Record<string, unknown> | null;
   const content = msg?.content ?? event.content;
   if (!Array.isArray(content)) {
-    return { calledEnterPlan: false, calledExitPlan: false, calledRequestReview: false, handoffTool: null };
+    return {
+      calledEnterPlan: false,
+      calledExitPlan: false,
+      calledRequestReview: false,
+      handoffTool: null,
+      toolCalls: [],
+      toolCallDetails: [],
+      textPreview: null,
+      fullText: null,
+    };
   }
   let calledEnterPlan = false;
   let calledExitPlan = false;
   let calledRequestReview = false;
   let handoffTool: string | null = null;
+  const toolCounts = new Map<string, number>();
+  const toolCallDetails: ToolCallDetail[] = [];
+  const textParts: string[] = [];
   for (const block of content) {
     if (!block || typeof block !== 'object') continue;
     const b = block as Record<string, unknown>;
+    if (b.type === 'text' && typeof b.text === 'string' && b.text.trim()) {
+      textParts.push(b.text);
+      continue;
+    }
     if (b.type !== 'tool-call') continue;
     if (typeof b.name === 'string' && b.name) {
       const callId = extractCallId(b);
       if (callId) toolCallNames.set(callId, b.name);
+      toolCounts.set(b.name, (toolCounts.get(b.name) ?? 0) + 1);
+      if (toolCallDetails.length < 16) {
+        toolCallDetails.push({
+          name: b.name,
+          argsPreview: formatToolArgsPreview(b.arguments ?? b.input ?? b.args),
+        });
+      }
     }
     if (b.name === config.enterToolName) {
       calledEnterPlan = true;
@@ -176,7 +266,16 @@ function inspectAssistantHandoffs(
       handoffTool = config.reviewToolName;
     }
   }
-  return { calledEnterPlan, calledExitPlan, calledRequestReview, handoffTool };
+  const toolCalls: string[] = [];
+  for (const [name, count] of toolCounts.entries()) {
+    toolCalls.push(count > 1 ? `${name}×${count}` : name);
+  }
+  const joinedText = textParts.join('\n\n').trim();
+  const textPreview = joinedText ? compactTextPreview(joinedText, 180) : null;
+  const fullText = joinedText
+    ? (joinedText.length > 8000 ? joinedText.slice(0, 7999) + '…' : joinedText)
+    : null;
+  return { calledEnterPlan, calledExitPlan, calledRequestReview, handoffTool, toolCalls, toolCallDetails, textPreview, fullText };
 }
 
 function activeRoleForState(state: ModelOrchestratorState, config: ResolvedModelOrchestratorConfig): {
@@ -322,6 +421,10 @@ export function foldSessionOrchestration(
           cacheHitRatio: ratio(cacheRead, uncachedIn),
           gateDeniedTools: [],
           handoffTool: calls.handoffTool,
+          toolCalls: calls.toolCalls,
+          toolCallDetails: calls.toolCallDetails,
+          textPreview: calls.textPreview,
+          fullText: calls.fullText,
         });
 
         const stepOutcome = onAssistantStepCompleted(state, calls, config, time ?? Date.now());
@@ -484,7 +587,8 @@ export function foldSessionOrchestration(
 }
 
 const DEFAULT_MAX_TRACE_BYTES = 4 * 1024 * 1024;
-const DEFAULT_MAX_RECENT_EVENTS = 50;
+const DEFAULT_MAX_RECENT_EVENTS = 200;
+const DEFAULT_MAX_EVENTS_PER_SESSION = 30;
 
 export function readGlobalTraceSummary(
   tracePath: string | null | undefined,
@@ -506,6 +610,7 @@ export function readGlobalTraceSummary(
     totalOutputTokens: 0,
     overallCacheHitRatio: null,
     byModel: [],
+    bySession: [],
     recentEvents: [],
   };
   if (!tracePath) return empty;
@@ -535,6 +640,26 @@ export function readGlobalTraceSummary(
     }
 
     const sessions = new Set<string>();
+    const sessionMap = new Map<
+      string,
+      {
+        sessionId: string;
+        firstTs: string | null;
+        lastTs: string | null;
+        steps: number;
+        switches: number;
+        gateDenials: number;
+        planHandbacks: number;
+        durationMs: number;
+        uncachedInputTokens: number;
+        cacheReadTokens: number;
+        outputTokens: number;
+        modelsSet: Set<string>;
+        latestEvent: string | null;
+        latestPhase: string | null;
+        events: TraceRecentEvent[];
+      }
+    >();
     const modelMap = new Map<string, Omit<TraceModelAggregate, 'cacheHitRatio'>>();
     const recent: TraceRecentEvent[] = [];
     let corruptLines = 0;
@@ -566,11 +691,62 @@ export function readGlobalTraceSummary(
       const sid = typeof rec.sessionId === 'string' ? rec.sessionId : null;
       if (sid) sessions.add(sid);
       const ev = typeof rec.event === 'string' ? rec.event : '';
+      const tsStr = typeof rec.ts === 'string' ? rec.ts : null;
+      const phaseStr = typeof rec.phase === 'string' ? rec.phase : null;
+      const fallbackRoute =
+        typeof rec.sourceProvider === 'string' && typeof rec.sourceModel === 'string'
+          ? `${rec.sourceProvider}/${rec.sourceModel}`
+          : null;
+      const effortSuffix =
+        typeof rec.reasoningEffort === 'string' && rec.reasoningEffort.trim()
+          ? ` (${rec.reasoningEffort.trim()})`
+          : '';
+      const targetStr =
+        typeof rec.target === 'string' && rec.target
+          ? rec.target
+          : fallbackRoute
+            ? fallbackRoute + effortSuffix
+            : null;
 
-      if (ev === 'plan_mode_gate_denied') gateDenials += 1;
+      let sessBucket = sid ? sessionMap.get(sid) : undefined;
+      if (sid && !sessBucket) {
+        sessBucket = {
+          sessionId: sid,
+          firstTs: tsStr,
+          lastTs: tsStr,
+          steps: 0,
+          switches: 0,
+          gateDenials: 0,
+          planHandbacks: 0,
+          durationMs: 0,
+          uncachedInputTokens: 0,
+          cacheReadTokens: 0,
+          outputTokens: 0,
+          modelsSet: new Set<string>(),
+          latestEvent: null,
+          latestPhase: null,
+          events: [],
+        };
+        sessionMap.set(sid, sessBucket);
+      }
+      if (sessBucket) {
+        if (tsStr && !sessBucket.firstTs) sessBucket.firstTs = tsStr;
+        if (tsStr) sessBucket.lastTs = tsStr;
+        if (ev) sessBucket.latestEvent = ev;
+        if (phaseStr) sessBucket.latestPhase = phaseStr;
+      }
+
+      if (ev === 'plan_mode_gate_denied') {
+        gateDenials += 1;
+        if (sessBucket) sessBucket.gateDenials += 1;
+      }
       if (ev === 'plan_handback') {
         planHandbacks += 1;
         totalSwitches += 1;
+        if (sessBucket) {
+          sessBucket.planHandbacks += 1;
+          sessBucket.switches += 1;
+        }
       } else if (
         ev === 'delegate_execution' ||
         ev === 'request_review' ||
@@ -578,6 +754,7 @@ export function readGlobalTraceSummary(
         ev === 'manual_phase_switch'
       ) {
         totalSwitches += 1;
+        if (sessBucket) sessBucket.switches += 1;
       }
 
       if (ev === 'step_completed' || ev === 'plan_handback' || ev === 'review_due_latched') {
@@ -595,12 +772,15 @@ export function readGlobalTraceSummary(
           totalCacheReadTokens += cacheRead;
           totalOutputTokens += outTok;
 
-          const route =
-            typeof rec.sourceProvider === 'string' && typeof rec.sourceModel === 'string'
-              ? `${rec.sourceProvider}/${rec.sourceModel}`
-              : typeof rec.target === 'string'
-                ? rec.target
-                : 'unknown';
+          const route = fallbackRoute ?? (typeof rec.target === 'string' ? rec.target : 'unknown');
+          if (sessBucket) {
+            sessBucket.steps += 1;
+            sessBucket.durationMs += dur;
+            sessBucket.uncachedInputTokens += uncachedIn;
+            sessBucket.cacheReadTokens += cacheRead;
+            sessBucket.outputTokens += outTok;
+            if (route !== 'unknown') sessBucket.modelsSet.add(route);
+          }
           const prev = modelMap.get(route) ?? {
             route,
             steps: 0,
@@ -618,21 +798,50 @@ export function readGlobalTraceSummary(
         }
       }
 
-      recent.push({
-        ts: typeof rec.ts === 'string' ? rec.ts : null,
+      const traceEv: TraceRecentEvent = {
+        ts: tsStr,
         sessionId: sid,
         event: ev,
-        phase: typeof rec.phase === 'string' ? rec.phase : null,
+        phase: phaseStr,
         activeExecutor: typeof rec.activeExecutor === 'string' ? rec.activeExecutor : null,
-        target: typeof rec.target === 'string' ? rec.target : null,
+        target: targetStr,
         reason: typeof rec.reason === 'string' ? rec.reason : null,
         toolName: typeof rec.toolName === 'string' ? rec.toolName : null,
-      });
+      };
+      if (sessBucket) {
+        if (fallbackRoute) sessBucket.modelsSet.add(fallbackRoute);
+        sessBucket.events.push(traceEv);
+        if (sessBucket.events.length > DEFAULT_MAX_EVENTS_PER_SESSION) {
+          sessBucket.events.shift();
+        }
+      }
+      recent.push(traceEv);
     }
 
     const byModel: TraceModelAggregate[] = [...modelMap.values()]
       .map((item) => ({ ...item, cacheHitRatio: ratio(item.cacheReadTokens, item.uncachedInputTokens) }))
       .sort((a, b) => b.steps - a.steps);
+
+    const bySession: TraceSessionSummary[] = [...sessionMap.values()]
+      .map((item) => ({
+        sessionId: item.sessionId,
+        firstTs: item.firstTs,
+        lastTs: item.lastTs,
+        steps: item.steps,
+        switches: item.switches,
+        gateDenials: item.gateDenials,
+        planHandbacks: item.planHandbacks,
+        durationMs: item.durationMs,
+        uncachedInputTokens: item.uncachedInputTokens,
+        cacheReadTokens: item.cacheReadTokens,
+        outputTokens: item.outputTokens,
+        cacheHitRatio: ratio(item.cacheReadTokens, item.uncachedInputTokens),
+        models: [...item.modelsSet],
+        latestEvent: item.latestEvent,
+        latestPhase: item.latestPhase,
+        events: [...item.events].reverse(),
+      }))
+      .sort((a, b) => String(b.lastTs ?? '').localeCompare(String(a.lastTs ?? '')));
 
     return {
       status: 'ok',
@@ -650,6 +859,7 @@ export function readGlobalTraceSummary(
       totalOutputTokens,
       overallCacheHitRatio: ratio(totalCacheReadTokens, totalUncachedInputTokens),
       byModel,
+      bySession,
       recentEvents: maxRecent > 0 ? recent.slice(-maxRecent).reverse() : [],
     };
   } catch (err) {

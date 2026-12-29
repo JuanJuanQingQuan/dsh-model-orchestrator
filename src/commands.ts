@@ -165,7 +165,19 @@ export function formatStatusReport(
 }
 
 function getLlmService(ctx: ContextLike): ContextLike['llm'] | undefined {
-  return ctx.llm ?? (ctx.get?.('llm') as ContextLike['llm'] | undefined);
+  if (typeof ctx.get === 'function') {
+    try {
+      const svc = ctx.get('llm') as ContextLike['llm'] | undefined;
+      if (svc) return svc;
+    } catch {
+      // fall through to direct property access for non-Cordis test stubs
+    }
+  }
+  try {
+    return ctx.llm;
+  } catch {
+    return undefined;
+  }
 }
 
 export interface CatalogModelInfo {

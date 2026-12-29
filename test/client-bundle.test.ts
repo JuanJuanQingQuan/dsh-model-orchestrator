@@ -905,7 +905,7 @@ test('SessionTab renders initial state, live execute state, expandable handoff, 
       // Handoff expandable button starts collapsed
       const expandButton = findAll(
         tree,
-        (n) => n.type === 'button' && n.props['aria-expanded'] === false,
+        (n) => n.type === 'button' && n.props['aria-expanded'] === false && /Expand|展开/.test(textOf(n)),
       )[0];
       assert.ok(expandButton, 'Handoff card must have aria-expanded toggle');
       assert.equal(text.includes('Full brief payload text'), false, 'Payload hidden until expanded');
@@ -939,19 +939,36 @@ test('SessionTab renders initial state, live execute state, expandable handoff, 
       const resetFilterTree = runtime.rerenderWith(SessionTab, props);
       const expandButtonAfterFilter = findAll(
         resetFilterTree,
-        (n) => n.type === 'button' && n.props['aria-expanded'] === false,
+        (n) => n.type === 'button' && n.props['aria-expanded'] === false && /Expand|展开/.test(textOf(n)),
       )[0];
       assert.ok(expandButtonAfterFilter, 'Handoff card must reappear after switching filter back to All');
-      // Click to expand
+      // Click to expand handoff
       expandButtonAfterFilter.props.onClick();
       const expandedTree = runtime.rerenderWith(SessionTab, props);
       const expandedButton = findAll(
         expandedTree,
-        (n) => n.type === 'button' && n.props['aria-expanded'] === true,
+        (n) => n.type === 'button' && n.props['aria-expanded'] === true && /Collapse|收起/.test(textOf(n)),
       )[0];
       assert.ok(expandedButton, 'Handoff toggle should become aria-expanded=true');
       assert.match(textOf(expandedTree), /Full brief payload text/);
       assert.ok(findAll(expandedTree, (n) => n.type === 'pre').length >= 1);
+
+      // Click a step row accordion to verify expandable step details and Copy button
+      const stepHeadBtn = findAll(
+        expandedTree,
+        (n) => n.type === 'button' && typeof n.props?.className === 'string' && n.props.className.includes('dmo-step-head'),
+      )[0];
+      assert.ok(stepHeadBtn, 'Step row must have clickable accordion header');
+      stepHeadBtn.props.onClick();
+      const stepExpandedTree = runtime.rerenderWith(SessionTab, props);
+      assert.ok(
+        findAll(stepExpandedTree, (n) => typeof n.props?.className === 'string' && n.props.className.includes('dmo-step-detail')).length >= 1,
+        'Clicking step header must expand step detail panel',
+      );
+      assert.ok(
+        findAll(stepExpandedTree, (n) => n.type === 'button' && /Copy|复制/.test(textOf(n))).length >= 1,
+        'Expanded step detail must expose Copy button',
+      );
 
       runtime.unmount();
     }

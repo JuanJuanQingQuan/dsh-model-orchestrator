@@ -58,6 +58,25 @@ function isSessionNotFoundError(err: unknown): boolean {
   );
 }
 
+function getOptionalService<K extends keyof ContextLike>(
+  ctx: ContextLike,
+  key: K,
+): ContextLike[K] | undefined {
+  if (typeof ctx.get === 'function') {
+    try {
+      const svc = ctx.get(key) as ContextLike[K] | undefined;
+      if (svc !== undefined) return svc;
+    } catch {
+      // fall through to direct property access for non-Cordis test stubs
+    }
+  }
+  try {
+    return ctx[key];
+  } catch {
+    return undefined;
+  }
+}
+
 function readSessionEvents(session: { events?: unknown[]; snapshotEvents?: () => unknown[] } | null | undefined): unknown[] {
   if (!session) return [];
   if (typeof session.snapshotEvents === 'function') {
@@ -150,17 +169,19 @@ export function registerOrchestratorRoutes(controller: RouteControllerSurface): 
 
           try {
             const liveAgent = ctx.agents?.get?.(sessionId);
-            const liveSession = liveAgent?.session ?? ctx.sessions?.get?.(sessionId) ?? null;
+            const sessionsSvc = getOptionalService(ctx, 'sessions');
+            const sessionQuerySvc = getOptionalService(ctx, 'sessionQuery');
+            const liveSession = liveAgent?.session ?? sessionsSvc?.get?.(sessionId) ?? null;
             let events: readonly unknown[] | null = null;
             let isLive = false;
 
             if (liveSession) {
               isLive = Boolean(liveAgent);
               events = readSessionEvents(liveSession);
-            } else if (typeof ctx.sessionQuery?.observeSession === 'function') {
+            } else if (typeof sessionQuerySvc?.observeSession === 'function') {
               let obs: { events?: readonly unknown[]; [Symbol.dispose]?: () => void } | null | undefined;
               try {
-                obs = await ctx.sessionQuery.observeSession(sessionId, { projectionMode: 'none' });
+                obs = await sessionQuerySvc.observeSession(sessionId, { projectionMode: 'none' });
               } catch (err) {
                 if (!isSessionNotFoundError(err)) throw err;
                 obs = null;

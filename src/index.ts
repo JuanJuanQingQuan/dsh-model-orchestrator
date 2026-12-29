@@ -254,7 +254,7 @@ function buildRawFromOverrides(overrides: RoleOverridePatch): Record<string, unk
  * - `agent/*`, `tools/result`, and `session/event` listeners for lifecycle, failure tracking, and `PlanHandback`.
  */
 export class ModelOrchestratorController extends Service {
-  static inject = ['tools', 'systemPrompt', 'agents'];
+  static inject = ['tools', 'systemPrompt', 'agents', 'llm'];
 
   declare public ctx: ContextLike;
   public readonly baseConfig: ResolvedModelOrchestratorConfig | null;
