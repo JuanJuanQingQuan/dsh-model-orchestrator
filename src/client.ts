@@ -390,6 +390,7 @@ const CSS_TEXT = [
   '.dmo-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }',
   '.dmo-field-label { font-size: 11px; font-weight: 600; color: var(--dsw-alias-label-secondary); }',
   '.dmo-input, .dmo-select { width: 100%; min-width: 0; border: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); border-radius: 6px; padding: 5px 8px; font-size: 12px; font-family: inherit; }',
+  '.dmo-select-inline { width: auto; min-width: 120px; max-width: 100%; }',
   '.dmo-input:focus, .dmo-select:focus { outline: 1px solid var(--dsw-alias-brand-primary); border-color: var(--dsw-alias-brand-primary); }',
   '.dmo-row { display: flex; align-items: center; gap: 8px; min-width: 0; }',
   '.dmo-row-wrap { flex-wrap: wrap; }',
@@ -1247,6 +1248,20 @@ function kpiCard(label: string, value: string, key?: string): any {
           : null;
 
         const content: any[] = [header];
+        if (loadError) {
+          content.push(
+            h(
+              'div',
+              { key: 'load-error', className: 'dmo-banner dmo-banner-error' },
+              h('span', null, t('global.loadError') + ': ' + loadError),
+              h(
+                'button',
+                { type: 'button', className: 'dmo-btn dmo-btn-sm', onClick: () => setLoadError(null) },
+                t('global.dismiss'),
+              ),
+            ),
+          );
+        }
         if (noticeBanner) content.push(noticeBanner);
 
         if (!data.configured || !cfg) {
@@ -1818,8 +1833,26 @@ function kpiCard(label: string, value: string, key?: string): any {
         const [selectedExecutor, setSelectedExecutor] = useState<string>('');
         const [refreshTick, setRefreshTick] = useState<number>(0);
 
-        const lastSeqRef = useRef<number | null>(null);
+        const lastSessionIdRef = useRef<string | null>(null);
+        const lastSeqRef = useRef<{ sessionId: string; seq: number } | null>(null);
         const abortRef = useRef<any>(null);
+
+        function abortCurrent(): void {
+          if (abortRef.current && typeof abortRef.current.abort === 'function') {
+            try {
+              abortRef.current.abort();
+            } catch {
+              // ignore abort errors
+            }
+          }
+          abortRef.current = null;
+        }
+
+        useEffect(() => {
+          return () => {
+            abortCurrent();
+          };
+        }, []);
 
         const fetchSession = useCallback(
           (signal?: any) => {
@@ -1855,26 +1888,29 @@ function kpiCard(label: string, value: string, key?: string): any {
         );
 
         useEffect(() => {
+          const sessionChanged = lastSessionIdRef.current !== sessionId;
+          lastSessionIdRef.current = sessionId;
+          if (sessionChanged) {
+            setSessionData(null);
+            setActionError(null);
+            setExpandedHandoffs({});
+            setSelectedExecutor('');
+          }
           if (!sessionId) {
+            abortCurrent();
             setLoading(false);
             return;
           }
           setLoading(true);
           setLoadError(null);
           setNotFound(false);
-          if (abortRef.current && typeof abortRef.current.abort === 'function') {
-            try {
-              abortRef.current.abort();
-            } catch {
-              // ignore abort errors
-            }
-          }
+          abortCurrent();
           const AC = g.AbortController;
           const controller = typeof AC === 'function' ? new AC() : null;
           abortRef.current = controller;
           const signal = controller ? controller.signal : undefined;
 
-          postApi('api/model-orchestrator/global', {})
+          postApi('api/model-orchestrator/global', {}, signal)
             .then((res) => {
               if (signal?.aborted) return;
               if (res.ok) setGlobalData(res.value);
@@ -1896,16 +1932,10 @@ function kpiCard(label: string, value: string, key?: string): any {
 
         useEffect(() => {
           const prev = lastSeqRef.current;
-          lastSeqRef.current = seq;
-          if (prev === null || prev === seq || !sessionId) return;
+          lastSeqRef.current = { sessionId, seq };
+          if (!sessionId || !prev || prev.sessionId !== sessionId || prev.seq === seq) return;
           const timer = setTimeout(() => {
-            if (abortRef.current && typeof abortRef.current.abort === 'function') {
-              try {
-                abortRef.current.abort();
-              } catch {
-                // ignore abort errors
-              }
-            }
+            abortCurrent();
             const AC = g.AbortController;
             const controller = typeof AC === 'function' ? new AC() : null;
             abortRef.current = controller;
@@ -1992,6 +2022,15 @@ function kpiCard(label: string, value: string, key?: string): any {
         }
 
         const cards: any[] = [];
+        if (loadError) {
+          cards.push(
+            h(
+              'div',
+              { className: 'dmo-banner dmo-banner-error', key: 'refresh-error' },
+              t('session.loadError') + ': ' + loadError,
+            ),
+          );
+        }
 
         if (sessionData.configured === false || !currentState) {
           cards.push(
@@ -2166,7 +2205,7 @@ function kpiCard(label: string, value: string, key?: string): any {
                   'select',
                   {
                     id: 'dmo-executor-select',
-                    className: 'dmo-select',
+                    className: 'dmo-select dmo-select-inline',
                     disabled: !isLive || busy,
                     value: currentExecutorValue,
                     onChange: (e: any) => setSelectedExecutor(e?.target?.value ?? ''),

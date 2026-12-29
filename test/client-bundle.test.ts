@@ -921,3 +921,105 @@ test('SessionTab renders initial state, live execute state, expandable handoff, 
     }
   }
 });
+
+test('SessionTab resets stale session state on sessionId switch without duplicate debounced fetch and surfaces refresh errors', async () => {
+  const code = readClientCode();
+
+  // 1. SessionTab sessionId switch + no duplicate debounced fetch + loadError shown
+  {
+    const sessionCalls: string[] = [];
+    const runtime = createStatefulReactMock();
+    const { plugin, sandbox } = setupVmEnv(code, runtime.react);
+    const localeSvc = createLocaleService('en');
+    const { ctx, slots } = createMockCtx(localeSvc);
+    plugin.apply(ctx);
+
+    sandbox.fetch = async (url: string, init: any) => {
+      if (url === 'api/model-orchestrator/global') {
+        return { status: 200, async json() { return { ok: true, value: makeGlobalPayload() }; } };
+      }
+      const body = init?.body ? JSON.parse(init.body) : {};
+      sessionCalls.push(body.sessionId);
+      if (body.sessionId === 'sess-a') {
+        return {
+          status: 200,
+          async json() {
+            return { ok: true, value: makeSessionPayload({ sessionId: 'sess-a' }) };
+          },
+        };
+      }
+      return {
+        status: 500,
+        async json() {
+          return { ok: false, error: { code: 'internal_error', message: 'boom-b' } };
+        },
+      };
+    };
+
+    const SessionTab = slots.find((s) => s.name === 'conversation.view')!.component;
+    const propsA = {
+      sessionId: 'sess-a',
+      useSession: (selector: (s: any) => any) => selector({ seq: 5 }),
+    };
+    runtime.render(SessionTab, propsA);
+    const treeA = await runtime.flush(SessionTab, propsA);
+    assert.match(textOf(treeA), /EXECUTE:fast/);
+
+    // Switch to sess-b with a different seq (5 -> 99)
+    const propsB = {
+      sessionId: 'sess-b',
+      useSession: (selector: (s: any) => any) => selector({ seq: 99 }),
+    };
+    runtime.rerenderWith(SessionTab, propsB);
+    const treeB = await runtime.flush(SessionTab, propsB);
+    const textB = textOf(treeB);
+    assert.equal(textB.includes('EXECUTE:fast'), false, 'Stale sess-a data must be cleared on sessionId switch');
+    assert.match(textB, /boom-b/, 'sess-b loadError must not be swallowed by stale sessionData');
+
+    // Wait past 120ms debounce window to confirm no spurious second fetch for sess-b
+    await new Promise((r) => setTimeout(r, 160));
+    const sessBCalls = sessionCalls.filter((id) => id === 'sess-b');
+    assert.equal(sessBCalls.length, 1, 'Switching sessionId must not trigger a duplicate debounced fetch');
+
+    runtime.unmount();
+  }
+
+  // 2. GlobalPanel surfaces loadError when manual Refresh fails after initial load
+  {
+    let failNext = false;
+    const runtime = createStatefulReactMock();
+    const { plugin, sandbox } = setupVmEnv(code, runtime.react);
+    const localeSvc = createLocaleService('en');
+    const { ctx, slots } = createMockCtx(localeSvc);
+    plugin.apply(ctx);
+
+    sandbox.fetch = async () => {
+      if (failNext) {
+        return {
+          status: 500,
+          async json() {
+            return { ok: false, error: { code: 'internal_error', message: 'refresh-boom' } };
+          },
+        };
+      }
+      return { status: 200, async json() { return { ok: true, value: makeGlobalPayload() }; } };
+    };
+
+    const GlobalPanel = slots.find((s) => s.name === 'main')!.component;
+    runtime.render(GlobalPanel, {});
+    const initialTree = await runtime.flush(GlobalPanel, {});
+    const refreshBtn = findAll(
+      initialTree,
+      (n) => n.type === 'button' && /Refresh/.test(textOf(n)),
+    )[0];
+    assert.ok(refreshBtn, 'Refresh button should be present');
+
+    failNext = true;
+    refreshBtn.props.onClick();
+    runtime.rerenderWith(GlobalPanel, {});
+    const afterRefreshTree = await runtime.flush(GlobalPanel, {});
+    assert.match(textOf(afterRefreshTree), /refresh-boom/, 'GlobalPanel must display refresh loadError');
+
+    runtime.unmount();
+  }
+});
