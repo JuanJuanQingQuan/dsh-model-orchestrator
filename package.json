@@ -27,6 +27,10 @@
       "types": "./dist/trace.d.ts",
       "default": "./dist/trace.js"
     },
+    "./history": {
+      "types": "./dist/history.d.ts",
+      "default": "./dist/history.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [
@@ -40,7 +44,7 @@
   "scripts": {
     "build": "tsc",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
-    "test": "npm run build && tsc -p tsconfig.test.json && node --test dist-test/test/plugin.test.js",
+    "test": "npm run build && tsc -p tsconfig.test.json && node --test dist-test/test/*.test.js",
     "prepare": "npm run build"
   },
   "engines": {
