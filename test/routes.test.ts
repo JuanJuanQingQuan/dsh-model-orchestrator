@@ -12,6 +12,7 @@ import { ModelOrchestratorController, listAvailableModelsCatalog } from '../src/
 function createHarness() {
   const routes = new Map<string, (req: Request) => Promise<Response>>();
   let disposedObs = 0;
+  let disposeRoutes: (() => void | Promise<void>) | undefined;
   let cfg = resolveConfig({
     planner: { provider: 'lead-p', model: 'lead-m', reasoningEffort: 'low' },
     executors: { fast: { provider: 'exec-p', model: 'exec-m', reasoningEffort: 'high' } },
@@ -41,7 +42,10 @@ function createHarness() {
     },
     sessionQuery: {
       observeSession: async (id: string) => {
-        if (id !== 'cold-1') throw new Error('not found');
+        if (id === 'explode-1') throw new Error('disk I/O failure');
+        if (id !== 'cold-1') {
+          throw Object.assign(new Error('not found'), { code: 'SESSION_QUERY_SESSION_NOT_FOUND' });
+        }
         return {
           events: [
             {
@@ -62,17 +66,19 @@ function createHarness() {
         };
       },
     },
-    inject: (_deps: string[], cb: (sub: any) => void) => {
-      cb({
+    inject: (_deps: string[], cb: (sub: any) => unknown) => {
+      disposeRoutes = cb({
         connection: {
           fetch: {
             register: (spec: { path: string; fetch: (req: Request) => Promise<Response> }) => {
               routes.set(spec.path, spec.fetch);
-              return () => routes.delete(spec.path);
+              return async () => {
+                routes.delete(spec.path);
+              };
             },
           },
         },
-      });
+      }) as (() => void | Promise<void>) | undefined;
     },
   };
 
@@ -107,11 +113,11 @@ function createHarness() {
   };
 
   registerOrchestratorRoutes(controller);
-  return { routes, ctx, getDisposedObs: () => disposedObs };
+  return { routes, ctx, getDisposedObs: () => disposedObs, getDisposeRoutes: () => disposeRoutes };
 }
 
 test('routes serve global, session (live/cold/404), and action endpoints', async () => {
-  const { routes, ctx, getDisposedObs } = createHarness();
+  const { routes, ctx, getDisposedObs, getDisposeRoutes } = createHarness();
   const globalRes = await (
     await routes.get('/api/model-orchestrator/global')!(
       new Request('http://localhost/api/model-orchestrator/global', { method: 'POST' }),
@@ -155,7 +161,7 @@ test('routes serve global, session (live/cold/404), and action endpoints', async
   assert.equal(coldRes.value.currentState.phase, 'execute');
   assert.equal(getDisposedObs(), 1);
 
-  delete ctx.sessionQuery;
+  // Unknown session when sessionQuery is mounted and throws SESSION_QUERY_SESSION_NOT_FOUND
   const notFoundHttp = await routes.get('/api/model-orchestrator/session')!(
     new Request('http://localhost/api/model-orchestrator/session', {
       method: 'POST',
@@ -166,6 +172,29 @@ test('routes serve global, session (live/cold/404), and action endpoints', async
   const notFoundBody = await notFoundHttp.json();
   assert.equal(notFoundBody.ok, false);
   assert.equal(notFoundBody.error.code, 'session_not_found');
+
+  // Genuine persistence error from observeSession becomes 500 internal_error
+  const explodeHttp = await routes.get('/api/model-orchestrator/session')!(
+    new Request('http://localhost/api/model-orchestrator/session', {
+      method: 'POST',
+      body: JSON.stringify({ sessionId: 'explode-1' }),
+    }),
+  );
+  assert.equal(explodeHttp.status, 500);
+  const explodeBody = await explodeHttp.json();
+  assert.equal(explodeBody.ok, false);
+  assert.equal(explodeBody.error.code, 'internal_error');
+  assert.match(explodeBody.error.message, /disk I\/O failure/);
+
+  // Non-object JSON body returns 400 bad_request
+  const arrayBodyHttp = await routes.get('/api/model-orchestrator/session')!(
+    new Request('http://localhost/api/model-orchestrator/session', {
+      method: 'POST',
+      body: JSON.stringify(['not', 'object']),
+    }),
+  );
+  assert.equal(arrayBodyHttp.status, 400);
+  assert.equal((await arrayBodyHttp.json()).error.code, 'bad_request');
 
   const updRes = await (
     await routes.get('/api/model-orchestrator/action')!(
@@ -217,6 +246,10 @@ test('routes serve global, session (live/cold/404), and action endpoints', async
   ).json();
   assert.equal(rstRes.ok, true);
   assert.equal(rstRes.value.hasOverrides, false);
+
+  // Async route disposers clean up all registered routes
+  await getDisposeRoutes()?.();
+  assert.equal(routes.size, 0);
 });
 
 test('ModelOrchestratorController boots in standby mode with {} config, activates live via update_roles, syncs agents, and resets back to standby', async () => {
@@ -342,6 +375,20 @@ test('ModelOrchestratorController boots in standby mode with {} config, activate
     assert.equal(sessionStandby.ok, true);
     assert.equal(sessionStandby.value.configured, false);
     assert.equal(sessionStandby.value.isLive, true);
+
+    // Partial update_roles while still in standby fails cleanly with 400 and stays unconfigured
+    const partialActivateHttp = await routes.get('/api/model-orchestrator/action')!(
+      new Request('http://localhost/api/model-orchestrator/action', {
+        method: 'POST',
+        body: JSON.stringify({ type: 'update_roles', patch: { reviewCadence: 20 } }),
+      }),
+    );
+    assert.equal(partialActivateHttp.status, 400);
+    const partialActivateBody = await partialActivateHttp.json();
+    assert.equal(partialActivateBody.ok, false);
+    assert.equal(partialActivateBody.error.code, 'action_failed');
+    assert.match(partialActivateBody.error.message, /Initial configuration requires both planner and executor/);
+    assert.equal(controller.isConfigured, false);
 
     const activateRes = await (
       await routes.get('/api/model-orchestrator/action')!(

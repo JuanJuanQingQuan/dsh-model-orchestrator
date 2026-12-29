@@ -42,10 +42,20 @@ async function readJsonBody(request: Request): Promise<Record<string, unknown> |
     const body: unknown = await request.json();
     return body && typeof body === 'object' && !Array.isArray(body)
       ? (body as Record<string, unknown>)
-      : {};
+      : null;
   } catch {
     return null;
   }
+}
+
+function isSessionNotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { code?: unknown; name?: unknown };
+  return (
+    e.code === 'SESSION_QUERY_SESSION_NOT_FOUND' ||
+    e.code === 'ENOENT' ||
+    e.name === 'SessionNotFoundError'
+  );
 }
 
 function readSessionEvents(session: { events?: unknown[]; snapshotEvents?: () => unknown[] } | null | undefined): unknown[] {
@@ -82,7 +92,7 @@ export function registerOrchestratorRoutes(controller: RouteControllerSurface): 
     if (typeof register !== 'function') return;
     const reg = register.bind(connCtx.connection!.fetch);
 
-    const disposers: Array<() => void> = [];
+    const disposers: Array<() => void | Promise<void>> = [];
 
     disposers.push(
       reg({
@@ -148,12 +158,20 @@ export function registerOrchestratorRoutes(controller: RouteControllerSurface): 
               isLive = Boolean(liveAgent);
               events = readSessionEvents(liveSession);
             } else if (typeof ctx.sessionQuery?.observeSession === 'function') {
-              const obs = await ctx.sessionQuery.observeSession(sessionId, { projectionMode: 'none' });
+              let obs: { events?: readonly unknown[]; [Symbol.dispose]?: () => void } | null | undefined;
               try {
-                events = Array.isArray(obs?.events) ? obs.events : [];
-              } finally {
-                if (obs && typeof obs[Symbol.dispose] === 'function') {
-                  obs[Symbol.dispose]!();
+                obs = await ctx.sessionQuery.observeSession(sessionId, { projectionMode: 'none' });
+              } catch (err) {
+                if (!isSessionNotFoundError(err)) throw err;
+                obs = null;
+              }
+              if (obs != null) {
+                try {
+                  events = Array.isArray(obs.events) ? obs.events : [];
+                } finally {
+                  if (typeof obs[Symbol.dispose] === 'function') {
+                    obs[Symbol.dispose]!();
+                  }
                 }
               }
             }
@@ -242,8 +260,8 @@ export function registerOrchestratorRoutes(controller: RouteControllerSurface): 
       }),
     );
 
-    return () => {
-      for (const dispose of disposers) dispose();
+    return async () => {
+      await Promise.all(disposers.map((dispose) => dispose()));
     };
   });
 }

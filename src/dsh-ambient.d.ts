@@ -61,7 +61,7 @@ declare module '@deepseek-ai/cordis' {
           methods: readonly string[];
           requestBody: 'buffered' | 'streaming';
           fetch: (request: Request) => Promise<Response>;
-        }) => () => void;
+        }) => () => void | Promise<void>;
       };
     };
     inject?: (deps: string[], callback: (subCtx: any) => unknown) => void;

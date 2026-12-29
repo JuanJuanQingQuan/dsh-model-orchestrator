@@ -515,6 +515,9 @@ export class ModelOrchestratorController extends Service {
         ? { executors: { ...(this.overrides.executors ?? {}), ...patch.executors } }
         : {}),
     };
+    if (!this.baseConfig && !canBuildConfigFromOverrides(mergedOverrides)) {
+      throw new Error('Initial configuration requires both planner and executor(s)');
+    }
     const nextConfig = this.baseConfig
       ? applyConfigOverrides(this.baseConfig, mergedOverrides)
       : resolveConfig(buildRawFromOverrides(mergedOverrides));
