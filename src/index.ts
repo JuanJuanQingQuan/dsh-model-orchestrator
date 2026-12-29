@@ -16,7 +16,9 @@ import {
   loadOverridesFile,
   removeOverridesFile,
   saveOverridesFile,
+  validateRoleAgainstCatalog,
   type AgentLike,
+  type SessionMetricsSnapshot,
 } from './commands.js';
 import {
   PLAN_EXECUTE_EVENT,
@@ -25,6 +27,7 @@ import {
   enterPlanMode,
   evaluateToolGate,
   exitPlanMode,
+  hasSessionHistory,
   latchReviewDue,
   onAssistantStepCompleted,
   onToolOutcome,
@@ -55,8 +58,10 @@ export {
   loadOverridesFile,
   saveOverridesFile,
   removeOverridesFile,
+  validateRoleAgainstCatalog,
   type AgentLike,
   type CommandControllerSurface,
+  type SessionMetricsSnapshot,
   type SlashCommandResult,
 } from './commands.js';
 export {
@@ -70,6 +75,7 @@ export {
   onToolOutcome,
   evaluateToolGate,
   consumePendingNotice,
+  hasSessionHistory,
   replayStateFromEvents,
   toEventPayload,
   type ModelOrchestratorPhase,
@@ -157,16 +163,20 @@ export function renderPolicyText(config: ResolvedModelOrchestratorConfig): strin
     ? `Direct file-write tools are gated in LEAD phase — include core code snippets/pseudocode directly in \`${config.exitToolName}\`.`
     : 'Prefer delegating repetitive edits when handing off is cheaper than doing them inline.';
 
+  const leadResponsibility = config.reviewer
+    ? 'exploratory research, requirement clarification, trade-offs, contracts, core code snippets/pseudocode, and course-correction/integration'
+    : 'exploratory research, requirement clarification, trade-offs, contracts, core code snippets/pseudocode, and review/correction';
+
   const lines = [
     `Shared-trajectory model orchestration is active (LEAD: ${plannerDesc}; EXECUTORS: [${execDesc}]).`,
-    `Split steps by intelligence demand, NOT "plan vs code" and NOT IO volume alone: keep exploratory research, requirement clarification, trade-offs, contracts, core code snippets/pseudocode, and review/correction on LEAD; offload routine execution steps that follow established direction (e.g., directed reads/searches, batch edits, builds/tests, log checks) to EXECUTOR via \`${config.exitToolName}\`${execHint} (default review_cadence=${config.reviewCadence}).`,
+    `Split steps by intelligence demand, NOT "plan vs code" and NOT IO volume alone: keep ${leadResponsibility} on LEAD; offload routine execution steps that follow established direction (e.g., directed reads/searches, batch edits, builds/tests, log checks) to EXECUTOR via \`${config.exitToolName}\`${execHint} (default review_cadence=${config.reviewCadence}).`,
     writeRule,
     `In EXECUTE phase, carry out the delegated brief and verify as specified; call \`${config.enterToolName}\` with a concise status report when done, blocked, a verification fails twice, assumptions break, high-intelligence decisions are needed, or \`[plan review due]\` appears.`,
   ];
 
   if (config.reviewer) {
     lines.push(
-      `For focused independent read-only review (contracts, compatibility, logic, concurrency, security), call \`${config.reviewToolName}\` (${formatRole(config.reviewer)}, maxReviewSteps=${config.maxReviewSteps}); report evidence-backed P0–P2 defects with exact file:line and return via \`${config.enterToolName}\`.`,
+      `For focused independent read-only review (contracts, compatibility, logic, concurrency, security), hand off early via \`${config.reviewToolName}\` (${formatRole(config.reviewer)}, maxReviewSteps=${config.maxReviewSteps}) rather than duplicating full review on LEAD; report evidence-backed P0–P2 defects with exact file:line and return via \`${config.enterToolName}\`.`,
     );
   }
   return lines.join(' ');
@@ -190,6 +200,9 @@ export class ModelOrchestratorController extends Service {
   public config: ResolvedModelOrchestratorConfig;
   private writeToolSet: Set<string>;
   private readonly states: Map<string, ModelOrchestratorState>;
+  private readonly stepStartTimes: Map<string, number>;
+  private readonly lastModelRoutes: Map<string, string>;
+  private readonly sessionMetrics: Map<string, SessionMetricsSnapshot>;
   private reviewToolDispose: (() => void) | null;
 
   constructor(ctx: ContextLike, rawConfig: ModelOrchestratorConfig) {
@@ -202,7 +215,14 @@ export class ModelOrchestratorController extends Service {
     this.config = applyConfigOverrides(this.baseConfig, this.overrides);
     this.writeToolSet = new Set(this.config.writeTools);
     this.states = new Map();
+    this.stepStartTimes = new Map();
+    this.lastModelRoutes = new Map();
+    this.sessionMetrics = new Map();
     this.reviewToolDispose = null;
+  }
+
+  getSessionMetrics(sessionId: string): SessionMetricsSnapshot | null {
+    return this.sessionMetrics.get(sessionId) ?? null;
   }
 
   getConfig(): ResolvedModelOrchestratorConfig {
@@ -246,7 +266,7 @@ export class ModelOrchestratorController extends Service {
           name: this.config.reviewToolName,
           host: 'independent',
           description:
-            'Switch this shared-trajectory session to the read-only REVIEWER model starting next step for targeted contract, compatibility, logic, concurrency, or security review.',
+            'Switch this shared-trajectory session to the read-only REVIEWER model starting next step for targeted contract, compatibility, logic, concurrency, or security review. Hand off early with exact scope and suspected risks — do not pre-compute the full review before delegating.',
           parameters: {
             scope: {
               type: 'string',
@@ -449,19 +469,48 @@ export class ModelOrchestratorController extends Service {
   initAgent(agent: AgentLike): void {
     const session = agent.session;
     const events = Array.isArray(session.events) ? session.events : null;
-    const hasHistory = Array.isArray(events) && events.some((e) => (e as { type?: string } | null)?.type === PLAN_EXECUTE_EVENT);
+    const hasHistory = hasSessionHistory(events, this.config);
     const replayed = hasHistory
       ? replayStateFromEvents(events, this.config)
       : createInitialState(this.config);
     this.states.set(session.id, replayed);
 
-    if (!hasHistory && this.config.initSessionWithPlanner) {
+    const activeRole = this.roleForState(replayed);
+    if (hasHistory) {
+      agent.model.select(roleToSelection(activeRole));
+    } else if (this.config.initSessionWithPlanner) {
       agent.model.select(roleToSelection(this.config.planner));
     }
     this.writeTrace(session.id, 'session_init', replayed, {
       replayed: hasHistory,
-      target: formatRole(this.roleForState(replayed)),
+      target: formatRole(activeRole),
+      reasoningEffort: activeRole.reasoningEffort ?? null,
     });
+  }
+
+  private async validateConfiguredRolesAtStartup(): Promise<void> {
+    const checks: Array<[string, Readonly<ModelRoleConfig>]> = [
+      ['planner', this.config.planner],
+      ...Object.entries(this.config.executors).map(
+        ([name, role]): [string, Readonly<ModelRoleConfig>] => [`executors.${name}`, role],
+      ),
+    ];
+    if (this.config.reviewer) {
+      checks.push(['reviewer', this.config.reviewer]);
+    }
+    for (const [label, role] of checks) {
+      try {
+        await validateRoleAgainstCatalog(this.ctx, role);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.ctx.logger?.warn?.(
+          'dsh-model-orchestrator: startup check warning for %s (%s): %s',
+          label,
+          formatRole(role),
+          msg,
+        );
+      }
+    }
   }
 
   writeTrace(
@@ -547,7 +596,7 @@ export class ModelOrchestratorController extends Service {
         name: this.config.exitToolName,
         host: 'independent',
         description:
-          'Hand off routine execution steps that no longer require frontier reasoning (e.g., applying edits, running builds/tests, broad reads, log checks) to an EXECUTOR model starting next step. Include core code snippets/pseudocode, contracts, verification commands, and stop conditions directly in `brief`. Refused if already in execute phase.',
+          'Hand off routine execution steps that no longer require frontier reasoning (e.g., applying edits, running builds/tests, broad reads, log checks) to an EXECUTOR model starting next step. Include core code snippets/pseudocode, contracts, verification commands, and stop conditions directly in `brief`. Hand off once direction is clear — do not pre-solve routine execution before delegating. Refused if already in execute phase.',
         parameters: exitParameters,
         output: {
           schema: {
@@ -718,6 +767,7 @@ export class ModelOrchestratorController extends Service {
     this.registerTools();
     this.registerGate();
     this.registerSlashCommand();
+    void this.validateConfiguredRolesAtStartup();
 
     ctx.on('agent/created', ({ agent }: { agent: AgentLike }) => {
       this.initAgent(agent);
@@ -725,6 +775,9 @@ export class ModelOrchestratorController extends Service {
 
     ctx.on('agent/disposed', ({ agent }: { agent: AgentLike }) => {
       this.states.delete(agent.session.id);
+      this.stepStartTimes.delete(agent.session.id);
+      this.lastModelRoutes.delete(agent.session.id);
+      this.sessionMetrics.delete(agent.session.id);
     });
 
     ctx.on('agent/pre-step', async ({ agent, messages, signal }: any, next: () => Promise<any>) => {
@@ -787,12 +840,59 @@ export class ModelOrchestratorController extends Service {
     });
 
     ctx.on('session/event', (session: { id: string }, event: any) => {
-      if (!event || event.type !== 'assistant/message') return;
+      if (!event) return;
+      if (event.type === 'step/start') {
+        const startMs = typeof event.time === 'number' ? event.time : Date.now();
+        this.stepStartTimes.set(session.id, startMs);
+        return;
+      }
+      if (event.type !== 'assistant/message') return;
       const current = this.getState(session.id);
+      const activeRole = this.roleForState(current);
       const msg = getEventMessage(event);
       const usage = extractUsage(event?.data ?? event);
       const sourceModel = msg?.source?.model ?? null;
       const sourceProvider = msg?.source?.provider ?? null;
+      const endMs = typeof event.time === 'number' ? event.time : Date.now();
+      const startMs = this.stepStartTimes.get(session.id);
+      const stepDurationMs = typeof startMs === 'number' && endMs >= startMs ? endMs - startMs : null;
+      this.stepStartTimes.delete(session.id);
+
+      const routeKey = sourceProvider && sourceModel ? `${sourceProvider}/${sourceModel}` : null;
+      const prevRoute = this.lastModelRoutes.get(session.id) ?? null;
+      const switchedFrom = routeKey && prevRoute && prevRoute !== routeKey ? prevRoute : null;
+      if (routeKey) this.lastModelRoutes.set(session.id, routeKey);
+
+      const uncachedIn = usage?.inputTokens ?? 0;
+      const cacheRead = usage?.cacheReadTokens ?? 0;
+      const totalIn = uncachedIn + cacheRead;
+      const cacheHitRatio = totalIn > 0 ? Number((cacheRead / totalIn).toFixed(4)) : null;
+
+      const prevMetrics = this.sessionMetrics.get(session.id) ?? {
+        steps: 0,
+        totalDurationMs: 0,
+        totalUncachedInputTokens: 0,
+        totalCacheReadTokens: 0,
+        totalOutputTokens: 0,
+      };
+      this.sessionMetrics.set(session.id, {
+        steps: prevMetrics.steps + 1,
+        totalDurationMs: prevMetrics.totalDurationMs + (stepDurationMs ?? 0),
+        totalUncachedInputTokens: prevMetrics.totalUncachedInputTokens + uncachedIn,
+        totalCacheReadTokens: prevMetrics.totalCacheReadTokens + cacheRead,
+        totalOutputTokens: prevMetrics.totalOutputTokens + (usage?.outputTokens ?? 0),
+      });
+
+      const stepTelemetry = {
+        sourceProvider,
+        sourceModel,
+        reasoningEffort: activeRole.reasoningEffort ?? null,
+        stepDurationMs,
+        switchedFrom,
+        cacheHitRatio,
+        usage,
+      };
+
       const calls = inspectHandoffCalls(event, this.config);
 
       const stepOutcome = onAssistantStepCompleted(current, calls, this.config);
@@ -803,28 +903,22 @@ export class ModelOrchestratorController extends Service {
           agent.model.select(roleToSelection(stepOutcome.targetRole));
         }
         this.writeTrace(session.id, 'plan_handback', stepOutcome.state, {
-          sourceProvider,
-          sourceModel,
+          ...stepTelemetry,
           target: formatRole(stepOutcome.targetRole),
-          usage,
         });
       } else if (stepOutcome.action === 'latch_review_due') {
         this.setState(session, stepOutcome.state);
         this.writeTrace(session.id, 'review_due_latched', stepOutcome.state, {
           trigger: current.phase === 'review' ? 'review_step_cap' : 'cadence_cap',
-          sourceProvider,
-          sourceModel,
-          usage,
+          ...stepTelemetry,
         });
       } else {
         this.states.set(session.id, stepOutcome.state);
         this.writeTrace(session.id, 'step_completed', stepOutcome.state, {
-          sourceProvider,
-          sourceModel,
+          ...stepTelemetry,
           calledEnterPlan: calls.calledEnterPlan,
           calledExitPlan: calls.calledExitPlan,
           calledRequestReview: calls.calledRequestReview,
-          usage,
         });
       }
     });

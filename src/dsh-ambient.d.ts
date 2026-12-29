@@ -13,7 +13,18 @@ declare module '@deepseek-ai/cordis' {
     logger?: LoggerLike;
     llm?: {
       listProviders?: () => Array<{ id?: string; provider?: string } | string>;
-      listModels?: (providerId: string) => Promise<Array<{ id?: string; model?: string; name?: string } | string>>;
+      listModels?: (providerId: string) => Promise<
+        Array<
+          | {
+              id?: string;
+              model?: string;
+              name?: string;
+              reasoningEfforts?: Record<string, unknown> | readonly string[];
+              reasoning?: { efforts?: readonly string[] } | boolean;
+            }
+          | string
+        >
+      >;
       isModelInCatalog?: (providerId: string, modelId: string) => Promise<boolean>;
     };
     get?: (name: string) => unknown;
