@@ -46,7 +46,7 @@
     "locale/*.json",
     "icon.svg",
     "examples/**/*.yml",
-    "docs/**/*.md",
+    "docs/*.md",
     "AGENT_INSTALL.md",
     "README*.md"
   ],

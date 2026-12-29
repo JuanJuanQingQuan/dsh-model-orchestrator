@@ -46,6 +46,7 @@ For the phase state machine, prefix KV cache sequence diagram, and intelligence-
 - **Hard supervision checkpoints (`reviewDue` + `PlanHandback`)**: Execution automatically latches a review checkpoint when hitting `reviewCadence` (default `15` steps), `failureHandbackThreshold` (default `2` consecutive tool errors), or new user input. Once latched, all tools except `return_to_lead` are refused; if the model replies with plain text instead, `PlanHandback` forcibly returns control to the Planner.
 - **Named multi-executor tiers, optional reviewer & explicit per-role `reasoningEffort`**: Configure a single `executor` or named `executors` (e.g., `fast`, `light`), plus an optional read-only `reviewer` (`request_review`). Setting explicit `reasoningEffort` per role is strongly recommended (when a dedicated `reviewer` is enabled, pairing a fast `low`/`medium` `planner` with a `high` `reviewer` prevents runaway single-step thinking timeouts and eliminates duplicate Lead/Reviewer reasoning). Both startup checks and `/orch` validate `reasoningEffort` against model catalogs.
 - **Hot-swap models without restarting (`/orch` slash command)**: Inspect or switch `planner`, `executors`, `reviewer`, `reviewCadence`, or active session phase directly from the DSH Web/TUI chat input box with zero LLM token cost, persisted automatically to `$DSH_HOME/orchestrator-overrides.json`.
+- **Built-in DSH Web GUI panels**: Ships a global **Model orchestrator** sidebar panel (zero-config standby setup, live role/gate controls, one-click YAML reset, and cross-session `tracePath` ledger analytics) plus a per-session **Orchestration** tab beside `Chat` / `Trajectory` (live phase, step budget & failure counters, `reviewDue` warning, manual switching, phase breakdown, and native-transcript replay timeline).
 - **Native transcript replay & rich JSONL telemetry**: Keeps active phase state in memory (without appending unknown custom events to DSH's strict session log), reconstructs phase/step state on resume directly from native DSH 0.3.x `tool/call` and `assistant/message` events (while retaining legacy `model-orchestrator/state` replay), and logs per-step `reasoningEffort`, `stepDurationMs`, `switchedFrom`, `cacheHitRatio`, and token usage to `tracePath` (summarized live in `/orch status`).
 
 ## Let Your Agent Install It
@@ -123,6 +124,13 @@ dsh --profile web --dump-config
 dsh --profile headless --json "Reply OK only."
 dsh web
 ```
+
+## Web GUI Panels
+
+When running `dsh web`, the plugin mounts two native panels automatically (with English and Simplified Chinese locales):
+
+- **Left Sidebar Global Panel (`Model orchestrator`)**: Supports zero-config standby initialization when `cordis.patch.yml` starts with `config: {}`, live role mapping updates for **Planner (`LEAD`)**, named **Executors** (add/edit/delete tiers and switch **Default**), and optional read-only **Reviewer**, supervision gate controls (`reviewCadence`, `maxReviewSteps`, `failureHandbackThreshold`, `blockWriteInLead`, `reviewOnUserMessage`), one-click **Reset to YAML**, and cross-session `tracePath` JSONL ledger statistics (sessions, steps, switches, cache hit ratio, token breakdown by model, gate denials, and recent orchestration events).
+- **Session View Tab (`Orchestration`, beside `Chat` / `Trajectory`)**: Displays the live phase badge (`LEAD` / `EXECUTE` / `REVIEW`) and active model, step cadence progress bar and consecutive failure indicator, `reviewDue` checkpoint warning banner, manual phase switching on live sessions, session-level phase breakdown bar, and a native-transcript replay timeline filterable by **Handoffs** vs. **Steps** (with expandable `<brief>` / `<scope>` / `<report>` payloads and per-step duration, token, and cache-hit metrics).
 
 ## Runtime Model Switching (`/orch` Slash Command)
 

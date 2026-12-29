@@ -45,6 +45,7 @@ flowchart TB
 - **用户照常提问，后台自动切换**：无需在提问里写任何模式名或工具名。新会话默认落在只读 `plan` 态，写文件工具被 `ctx.tools.guard()` 硬拦截；强模型看完源码后自然调用 `delegate_execution` 附带 `<brief>` 交棒给执行模型。
 - **硬门控防跑偏（`reviewDue` + `PlanHandback`）**：执行步数触达 `reviewCadence`（默认 `15` 步）、工具连续报错达 `failureHandbackThreshold`（默认 `2` 次）或用户中途插话时，自动锁死除 `return_to_lead` 外的全部工具要求汇报；假如模型无视门控只回纯文本，`PlanHandback` 会直接强切回强模型。
 - **支持多档执行模型、只读审查员与角色级 `reasoningEffort` 分档**：可配单个 `executor`，也可配 `executors` 按任务轻重选档位，还可加配只读 `reviewer`（自动注册 `request_review`）。建议为每个角色显式指定 `reasoningEffort`（尤其是配置了深度 `reviewer` 时，让 `planner` 跑轻量快调度档 `low`/`medium`、`reviewer` 跑 `high`，既避免单步无上限长思考撞流空闲超时，也从根源消除 LEAD 与 REVIEWER 重复深度推理），启动期与 `/orch` 热换均会按模型目录校验 `reasoningEffort` 合法性。
+- **内置 DSH Web 可视化面板与 `/orch` 热切换**：左侧边栏挂载**模型编排**全局面板（支持零配置待机引导、角色与门控实时保存、一键恢复初始 YAML、跨会话 `tracePath` 账本统计），每个会话顶部在 `Chat` / `Trajectory` 旁挂载**编排状态**标签页（实时查看当前阶段、步数进度、连续报错、`reviewDue` 门控横幅、手动切阶段及完整交接时间线），聊天框内也可随时用 `/orch` 零 Token 热换模型。
 - **零日志污染原生重放 & 全链路观测账本**：当前阶段状态仅在内存维护（不向 DSH 核心会话日志写入未知自定义事件），会话 Resume 时直接从 DSH 0.3.x 原生 `tool/call` 与 `assistant/message` 事件无损还原阶段、步数与模型选择（向下兼容旧 `model-orchestrator/state` 事件）；开启 `tracePath` 后自动记录每次切换、门控拦截及每步的 `reasoningEffort`、`stepDurationMs`、`switchedFrom`、`cacheHitRatio` 与 Token 明细，并在 `/orch status` 实时汇总。
 
 ## 让 Agent 自主安装与适配
@@ -122,6 +123,13 @@ dsh --profile web --dump-config
 dsh --profile headless --json "Reply OK only."
 dsh web
 ```
+
+## Web GUI 编排面板
+
+启动 `dsh web` 后，插件会自动挂载全局配置面板与单会话状态页（内置中英双语）：
+
+- **左侧边栏全局面板（`模型编排`）**：支持 `config: {}` 零配置待机初始化，可直接可视化调整 **Planner（`LEAD`）**、命名 **Executors** 档位（增删改与切换默认档）及可选只读 **Reviewer**，实时修改监督门控参数（`reviewCadence`、`maxReviewSteps`、`failureHandbackThreshold`、`blockWriteInLead`、`reviewOnUserMessage`），支持一键恢复初始 YAML 配置，并汇总展示跨会话 `tracePath` JSONL 账本统计（会话数、总步数、阶段切换、缓存命中率、按模型拆分的 Token 与耗时、门控拦截次数及最近编排事件）。
+- **会话视图标签页（`编排状态`，位于 `Chat` / `Trajectory` 旁）**：实时展示当前阶段徽章（`LEAD` / `EXECUTE` / `REVIEW`）与生效模型、步数预算进度条与连续失败计数、`reviewDue` 复查锁存横幅，支持在线会话手动切换阶段，并提供单会话阶段占比条与原生轨迹重放时间线（可按交接事件 Handoffs 或单步执行 Steps 筛选，展开查看 `<brief>` / `<scope>` / `<report>` 原文及每步耗时、Token 与缓存命中率）。
 
 ## 运行时用 `/orch` 命令热换模型
 
