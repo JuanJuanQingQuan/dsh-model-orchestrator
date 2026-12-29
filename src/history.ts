@@ -511,8 +511,8 @@ export function readGlobalTraceSummary(
   if (!tracePath) return empty;
   if (!fs.existsSync(tracePath)) return { ...empty, status: 'missing' };
 
-  const maxBytes = options.maxBytes ?? DEFAULT_MAX_TRACE_BYTES;
-  const maxRecent = options.maxRecent ?? DEFAULT_MAX_RECENT_EVENTS;
+  const maxBytes = Math.max(1, Math.trunc(options.maxBytes ?? DEFAULT_MAX_TRACE_BYTES));
+  const maxRecent = Math.trunc(options.maxRecent ?? DEFAULT_MAX_RECENT_EVENTS);
 
   try {
     const stat = fs.statSync(tracePath);
@@ -650,7 +650,7 @@ export function readGlobalTraceSummary(
       totalOutputTokens,
       overallCacheHitRatio: ratio(totalCacheReadTokens, totalUncachedInputTokens),
       byModel,
-      recentEvents: recent.slice(-maxRecent).reverse(),
+      recentEvents: maxRecent > 0 ? recent.slice(-maxRecent).reverse() : [],
     };
   } catch (err) {
     return {

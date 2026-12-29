@@ -665,6 +665,7 @@ test('GlobalPanel renders loading, standby, active, and trace states in both loc
 
       const text = textOf(tree);
       assert.match(text, /~\/\.dsh\/orchestrator-trace\.jsonl/);
+      assert.match(text, /- id: model-orchestrator/);
       const initButtons = findAll(
         tree,
         (n) =>
@@ -706,6 +707,8 @@ test('GlobalPanel renders loading, standby, active, and trace states in both loc
       assert.match(text, /exec-p\/exec-m/);
       assert.match(text, /fast/);
       assert.match(text, /deep/);
+      assert.match(text, /0\.\.50/);
+      assert.doesNotMatch(text, /\{max\}/);
 
       // Reset button present because hasOverrides === true
       const resetButtons = findAll(
@@ -743,6 +746,7 @@ test('GlobalPanel renders loading, standby, active, and trace states in both loc
       const singlePayload = makeGlobalPayload({
         config: {
           ...makeGlobalPayload().config,
+          reviewer: null,
           executors: {
             fast: { provider: 'exec-p', model: 'exec-m', reasoningEffort: 'low' },
           },
@@ -786,7 +790,52 @@ test('GlobalPanel renders loading, standby, active, and trace states in both loc
       assert.equal(deleteButtons[0]!.props.disabled, true, 'Last executor Delete must be disabled');
 
       const text = textOf(tree);
-      assert.match(text, /~\/\.dsh\/orchestrator-trace\.jsonl/);
+      assert.match(text, /\/tmp\/missing-trace\.jsonl/);
+      assert.doesNotMatch(text, /- id: model-orchestrator/);
+      assert.equal(
+        findAll(tree, (n) => n.type === 'pre').length,
+        0,
+        'Missing trace file must not render YAML setup snippet',
+      );
+
+      // Reviewer draft state clarity when config.reviewer is null
+      const switches = findAll(tree, (n) => n.type === 'button' && n.props.role === 'switch');
+      assert.ok(switches.length >= 1, 'Reviewer switch should render');
+      assert.equal(switches[0]!.props['aria-checked'], false);
+      switches[0]!.props.onClick();
+      const draftTree = runtime.rerenderWith(GlobalPanel, {});
+      const draftText = textOf(draftTree);
+      assert.match(draftText, /Draft \(unsaved\)|草稿（未保存）/);
+      assert.doesNotMatch(draftText, /Enabled|已启用/);
+      const cancelButtons = findAll(
+        draftTree,
+        (n) => n.type === 'button' && /^(Cancel|取消)$/.test(textOf(n).trim()),
+      );
+      assert.ok(cancelButtons.length >= 1, 'Draft reviewer should show Cancel button');
+      cancelButtons[0]!.props.onClick();
+      const canceledTree = runtime.rerenderWith(GlobalPanel, {});
+      const canceledText = textOf(canceledTree);
+      assert.match(canceledText, /Disabled|已禁用/);
+      assert.doesNotMatch(canceledText, /Draft \(unsaved\)|草稿（未保存）/);
+
+      // Invalid gate save shows a sticky notice banner
+      const cadenceInput = findAll(canceledTree, (n) => n.type === 'input' && n.props.id === 'dmo-gate-cadence')[0];
+      assert.ok(cadenceInput, 'Review cadence input should render');
+      cadenceInput.props.onChange({ target: { value: '999' } });
+      const invalidTree = runtime.rerenderWith(GlobalPanel, {});
+      const saveGatesBtn = findAll(
+        invalidTree,
+        (n) => n.type === 'button' && /Save Gates|保存门控/.test(textOf(n)),
+      )[0];
+      assert.ok(saveGatesBtn, 'Save Gates button should render');
+      saveGatesBtn.props.onClick();
+      const noticeTree = runtime.rerenderWith(GlobalPanel, {});
+      const stickyBanners = findAll(
+        noticeTree,
+        (n) => typeof n.props?.className === 'string' && n.props.className.includes('dmo-banner-sticky'),
+      );
+      assert.ok(stickyBanners.length >= 1, 'GlobalPanel notice banner must be sticky');
+      assert.match(textOf(noticeTree), /Gates must be non-negative|门控参数/);
 
       runtime.unmount();
     }
@@ -861,8 +910,40 @@ test('SessionTab renders initial state, live execute state, expandable handoff, 
       assert.ok(expandButton, 'Handoff card must have aria-expanded toggle');
       assert.equal(text.includes('Full brief payload text'), false, 'Payload hidden until expanded');
 
+      // Timeline filter buttons expose aria-pressed state and update on click
+      const filterButtons = findAll(
+        tree,
+        (n) => n.type === 'button' && typeof n.props?.className === 'string' && n.props.className.includes('dmo-seg-btn'),
+      );
+      assert.equal(filterButtons.length, 3, 'Timeline must render three filter buttons');
+      assert.deepEqual(
+        filterButtons.map((b) => b.props['aria-pressed']),
+        [true, false, false],
+        'Initial aria-pressed state should select All',
+      );
+      const handoffsFilterBtn = filterButtons.find((b) => /Handoffs|交接/.test(textOf(b)));
+      assert.ok(handoffsFilterBtn, 'Handoffs filter button should be present');
+      handoffsFilterBtn.props.onClick();
+      const filteredTree = runtime.rerenderWith(SessionTab, props);
+      const filteredButtons = findAll(
+        filteredTree,
+        (n) => n.type === 'button' && typeof n.props?.className === 'string' && n.props.className.includes('dmo-seg-btn'),
+      );
+      assert.deepEqual(
+        filteredButtons.map((b) => b.props['aria-pressed']),
+        [false, true, false],
+        'Clicking Handoffs must update aria-pressed state',
+      );
+      // Switch back to All so subsequent expand assertion sees the handoff card again
+      filteredButtons[0]!.props.onClick();
+      const resetFilterTree = runtime.rerenderWith(SessionTab, props);
+      const expandButtonAfterFilter = findAll(
+        resetFilterTree,
+        (n) => n.type === 'button' && n.props['aria-expanded'] === false,
+      )[0];
+      assert.ok(expandButtonAfterFilter, 'Handoff card must reappear after switching filter back to All');
       // Click to expand
-      expandButton.props.onClick();
+      expandButtonAfterFilter.props.onClick();
       const expandedTree = runtime.rerenderWith(SessionTab, props);
       const expandedButton = findAll(
         expandedTree,

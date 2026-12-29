@@ -84,11 +84,13 @@ const EN_DICT: Record<string, string> = {
   'reviewer.toggle': 'Enable reviewer',
   'reviewer.enabled': 'Enabled',
   'reviewer.disabled': 'Disabled',
+  'reviewer.draft': 'Draft (unsaved)',
+  'reviewer.cancel': 'Cancel',
   'reviewer.save': 'Save Reviewer',
 
   'gates.title': 'Supervision Gates',
   'gates.desc': 'Step budgets and failure thresholds that latch reviewDue and force handbacks.',
-  'gates.reviewCadence': 'Review cadence (0..max)',
+  'gates.reviewCadence': 'Review cadence (0..{max})',
   'gates.reviewCadenceHint': '0 disables periodic review checkpoints.',
   'gates.maxReviewSteps': 'Max review steps (0 = unlimited)',
   'gates.failureThreshold': 'Failure handback threshold (0 = off)',
@@ -247,11 +249,13 @@ const ZH_DICT: Record<string, string> = {
   'reviewer.toggle': '启用 Reviewer',
   'reviewer.enabled': '已启用',
   'reviewer.disabled': '已禁用',
+  'reviewer.draft': '草稿（未保存）',
+  'reviewer.cancel': '取消',
   'reviewer.save': '保存 Reviewer',
 
   'gates.title': '监督门控参数',
   'gates.desc': '步数预算与连续失败阈值，用于锁存 reviewDue 并触发强制交棒。',
-  'gates.reviewCadence': '审查周期（0..上限）',
+  'gates.reviewCadence': '复查步数周期（0..{max}）',
   'gates.reviewCadenceHint': '设为 0 可关闭周期审查检查点。',
   'gates.maxReviewSteps': '审查最大步数（0 表示不限制）',
   'gates.failureThreshold': '连续失败交棒阈值（0 表示关闭）',
@@ -369,8 +373,8 @@ const CSS_TEXT = [
   '.dmo-btn { appearance: none; border: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); border-radius: 7px; padding: 6px 12px; font-size: 12px; font-weight: 500; cursor: pointer; line-height: 1.3; white-space: nowrap; }',
   '.dmo-btn:hover:not(:disabled) { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 10%, var(--dsw-alias-bg-layer-2)); border-color: var(--dsw-alias-brand-primary); }',
   '.dmo-btn:disabled { opacity: 0.5; cursor: not-allowed; }',
-  '.dmo-btn-primary { background: var(--dsw-alias-brand-primary); border-color: var(--dsw-alias-brand-primary); color: var(--dsw-alias-bg-base); }',
-  '.dmo-btn-primary:hover:not(:disabled) { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 86%, var(--dsw-alias-bg-base)); border-color: var(--dsw-alias-brand-primary); }',
+  '.dmo-btn-primary { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 16%, var(--dsw-alias-bg-layer-1)); color: var(--dsw-alias-brand-primary); border-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 45%, var(--dsw-alias-border-l2)); font-weight: 600; }',
+  '.dmo-btn-primary:hover:not(:disabled) { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 24%, var(--dsw-alias-bg-layer-1)); border-color: var(--dsw-alias-brand-primary); }',
   '.dmo-btn-danger { color: var(--dsw-alias-state-error-primary); border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 40%, var(--dsw-alias-border-l1)); }',
   '.dmo-btn-sm { padding: 4px 8px; font-size: 11px; }',
   '.dmo-badge { display: inline-flex; align-items: center; gap: 4px; border-radius: 999px; padding: 2px 9px; font-size: 11px; font-weight: 500; border: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-secondary); white-space: nowrap; }',
@@ -384,6 +388,9 @@ const CSS_TEXT = [
   '.dmo-banner-error { background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 12%, transparent); border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 32%, transparent); color: var(--dsw-alias-state-error-primary); }',
   '.dmo-banner-warn { background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 12%, transparent); border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 32%, transparent); color: var(--dsw-alias-state-warn-primary); }',
   '.dmo-banner-info { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 10%, transparent); border-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 28%, transparent); color: var(--dsw-alias-brand-primary); }',
+  '.dmo-banner-sticky { position: sticky; top: 0; z-index: 5; background-color: var(--dsw-alias-bg-layer-1); }',
+  '.dmo-banner-sticky.dmo-banner-ok { background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 14%, var(--dsw-alias-bg-layer-1)); }',
+  '.dmo-banner-sticky.dmo-banner-error { background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 14%, var(--dsw-alias-bg-layer-1)); }',
   '.dmo-grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }',
   '.dmo-grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }',
   '.dmo-grid-kpi { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }',
@@ -1008,27 +1015,24 @@ function kpiCard(label: string, value: string, key?: string): any {
         } else {
           body.push(h('div', { className: 'dmo-muted', key: 'no-events' }, t('trace.noEvents')));
         }
-      } else if (trace.status === 'unconfigured' || trace.status === 'missing') {
+      } else if (trace.status === 'unconfigured') {
         body.push(
-          h(
-            'p',
-            { className: 'dmo-card-desc', key: 'trace-guide-desc' },
-            trace.status === 'missing' ? t('trace.missing') : t('trace.unconfigured'),
-          ),
-        );
-        if (trace.status === 'missing' && trace.tracePath) {
-          body.push(h('div', { className: 'dmo-mono', key: 'missing-path' }, String(trace.tracePath)));
-        }
-        body.push(
+          h('p', { className: 'dmo-card-desc', key: 'trace-guide-desc' }, t('trace.unconfigured')),
           h(
             'pre',
             { className: 'dmo-pre-snippet', key: 'trace-guide-snippet' },
-            'cordis.patch.yml:\n' +
-              '  - name: model-orchestrator\n' +
-              '    config:\n' +
-              '      tracePath: ~/.dsh/orchestrator-trace.jsonl\n',
+            '# ~/.dsh/cordis.patch.yml (add tracePath inside your model-orchestrator config)\n' +
+              '- id: model-orchestrator\n' +
+              '  config:\n' +
+              '    # ...keep planner & executors...\n' +
+              '    tracePath: ~/.dsh/orchestrator-trace.jsonl\n',
           ),
         );
+      } else if (trace.status === 'missing') {
+        body.push(h('p', { className: 'dmo-card-desc', key: 'trace-guide-desc' }, t('trace.missing')));
+        if (trace.tracePath) {
+          body.push(h('div', { className: 'dmo-mono', key: 'missing-path' }, String(trace.tracePath)));
+        }
       } else {
         body.push(
           h(
@@ -1236,7 +1240,9 @@ function kpiCard(label: string, value: string, key?: string): any {
               'div',
               {
                 key: 'notice',
-                className: 'dmo-banner ' + (notice.kind === 'error' ? 'dmo-banner-error' : 'dmo-banner-ok'),
+                className:
+                  'dmo-banner dmo-banner-sticky ' +
+                  (notice.kind === 'error' ? 'dmo-banner-error' : 'dmo-banner-ok'),
               },
               h('span', null, notice.text),
               h(
@@ -1602,6 +1608,7 @@ function kpiCard(label: string, value: string, key?: string): any {
           content.push(executorsCard);
 
           const reviewerActive = reviewerToggle !== null ? reviewerToggle : Boolean(cfg.reviewer);
+          const reviewerIsDraft = reviewerToggle === true && !cfg.reviewer;
           const onToggleReviewer = () => {
             const currentlyActive = reviewerToggle !== null ? reviewerToggle : Boolean(cfg.reviewer);
             if (currentlyActive) {
@@ -1615,6 +1622,10 @@ function kpiCard(label: string, value: string, key?: string): any {
               }
               setReviewerToggle(true);
             }
+          };
+          const onCancelReviewerDraft = () => {
+            setReviewerToggle(null);
+            setReviewerDraft(cfg.reviewer ? roleToDraft(cfg.reviewer, catalog) : roleToDraft(cfg.planner, catalog));
           };
           const onSaveReviewer = () => {
             const role = draftToRole(reviewerDraft);
@@ -1636,7 +1647,9 @@ function kpiCard(label: string, value: string, key?: string): any {
                 h(
                   'div',
                   { className: 'dmo-row' },
-                  h('span', { className: 'dmo-muted' }, reviewerActive ? t('reviewer.enabled') : t('reviewer.disabled')),
+                  reviewerIsDraft
+                    ? h('span', { className: 'dmo-badge dmo-badge-warn' }, t('reviewer.draft'))
+                    : h('span', { className: 'dmo-muted' }, reviewerActive ? t('reviewer.enabled') : t('reviewer.disabled')),
                   h(
                     'button',
                     {
@@ -1678,6 +1691,18 @@ function kpiCard(label: string, value: string, key?: string): any {
                         },
                         t('reviewer.save'),
                       ),
+                      reviewerIsDraft
+                        ? h(
+                            'button',
+                            {
+                              type: 'button',
+                              className: 'dmo-btn',
+                              disabled: busy,
+                              onClick: onCancelReviewerDraft,
+                            },
+                            t('reviewer.cancel'),
+                          )
+                        : null,
                     ),
                   )
                 : null,
@@ -1728,7 +1753,11 @@ function kpiCard(label: string, value: string, key?: string): any {
                 h(
                   'div',
                   { className: 'dmo-field' },
-                  h('label', { className: 'dmo-field-label', htmlFor: 'dmo-gate-cadence' }, t('gates.reviewCadence')),
+                  h(
+                    'label',
+                    { className: 'dmo-field-label', htmlFor: 'dmo-gate-cadence' },
+                    t('gates.reviewCadence', { max: String(cfg.maxAllowedReviewCadence ?? 50) }),
+                  ),
                   h('input', {
                     id: 'dmo-gate-cadence',
                     className: 'dmo-input',
@@ -2494,6 +2523,7 @@ function kpiCard(label: string, value: string, key?: string): any {
                   {
                     type: 'button',
                     className: 'dmo-seg-btn' + (filter === 'all' ? ' dmo-seg-btn-active' : ''),
+                    'aria-pressed': filter === 'all',
                     onClick: () => setFilter('all'),
                   },
                   t('session.timeline.all', { count: handoffs.length + steps.length }),
@@ -2503,6 +2533,7 @@ function kpiCard(label: string, value: string, key?: string): any {
                   {
                     type: 'button',
                     className: 'dmo-seg-btn' + (filter === 'handoffs' ? ' dmo-seg-btn-active' : ''),
+                    'aria-pressed': filter === 'handoffs',
                     onClick: () => setFilter('handoffs'),
                   },
                   t('session.timeline.handoffs', { count: handoffs.length }),
@@ -2512,6 +2543,7 @@ function kpiCard(label: string, value: string, key?: string): any {
                   {
                     type: 'button',
                     className: 'dmo-seg-btn' + (filter === 'steps' ? ' dmo-seg-btn-active' : ''),
+                    'aria-pressed': filter === 'steps',
                     onClick: () => setFilter('steps'),
                   },
                   t('session.timeline.steps', { count: steps.length }),

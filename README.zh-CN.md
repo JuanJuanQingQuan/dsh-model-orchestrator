@@ -174,6 +174,8 @@ dsh web
 | `injectGuidance` | 否 | `true` | 自动注入静态 `model-orchestrator:policy` 系统提示段落（保活前缀 KV Cache） |
 | `tracePath` | 否 | `null` | JSONL 观测日志路径（支持 `~/`） |
 
+> **待机模式（`config: {}`）**：插件包内置的 [`cordis.patch.yml`](cordis.patch.yml) 默认配置为 `config: {}`（零开销待机模式），直到通过 `cordis.patch.yml`、`/orch` 命令或 Web GUI 左侧「模型编排」面板完成 `planner` 与 `executor`/`executors` 绑定后正式接管会话编排。
+
 ## 本地开发与测试
 
 ```bash

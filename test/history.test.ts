@@ -291,3 +291,31 @@ test('readGlobalTraceSummary applies bounded tail windowing (maxBytes) cleanly w
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('readGlobalTraceSummary clamps non-positive maxBytes and maxRecent', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dmo-trace-bounds-'));
+  try {
+    const tracePath = path.join(tmpDir, 'trace.jsonl');
+    const lines = [
+      JSON.stringify({ ts: '2026-12-27T01:00:00Z', sessionId: 's1', event: 'step_completed', phase: 'plan' }),
+      JSON.stringify({ ts: '2026-12-27T01:01:00Z', sessionId: 's1', event: 'delegate_execution', phase: 'execute' }),
+    ];
+    fs.writeFileSync(tracePath, `${lines.join('\n')}\n`, 'utf8');
+
+    const zeroRecent = readGlobalTraceSummary(tracePath, { maxRecent: 0 });
+    assert.equal(zeroRecent.status, 'ok');
+    assert.equal(zeroRecent.recentEvents.length, 0);
+
+    const negRecent = readGlobalTraceSummary(tracePath, { maxRecent: -5 });
+    assert.equal(negRecent.status, 'ok');
+    assert.equal(negRecent.recentEvents.length, 0);
+
+    const zeroBytes = readGlobalTraceSummary(tracePath, { maxBytes: 0 });
+    assert.equal(zeroBytes.status, 'ok');
+    assert.equal(zeroBytes.truncated, true);
+    assert.equal(zeroBytes.corruptLines, 0);
+    assert.equal(zeroBytes.recentEvents.length, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

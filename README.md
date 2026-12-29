@@ -175,6 +175,8 @@ Other DSH plugins can also call `ctx.modelOrchestrator.updateRoles(patch, { agen
 | `injectGuidance` | No | `true` | Register static `model-orchestrator:policy` system-prompt section (preserves prefix KV cache) |
 | `tracePath` | No | `null` | Optional JSONL trace output path (supports `~/`) |
 
+> **Standby mode (`config: {}`)**: Bundle installation ships [`cordis.patch.yml`](cordis.patch.yml) with `config: {}` so the plugin loads in zero-overhead standby mode until `planner` and `executor`/`executors` are configured via `cordis.patch.yml`, `/orch`, or the **Model orchestrator** Web GUI sidebar panel.
+
 ## Development
 
 ```bash
