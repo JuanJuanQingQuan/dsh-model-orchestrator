@@ -114,49 +114,47 @@ DSH 标准 `anthropic-messages`、`openai-completions` 和 `openai-responses` �
 ### 安装插件
 
 ```bash
-dsh plugin --profile web add /absolute/path/to/dsh-model-orchestrator
+dsh plugin --profile web add file:/absolute/path/to/dsh-model-orchestrator
 ```
 
-### 在默认配置里声明角色
+### 在 Web profile 中配置角色
 
-DSH 启动时会自动加载 `$DSH_HOME/cordis.patch.yml`（即 `~/.dsh/cordis.patch.yml`，对所有 profile 生效；只想对 Web 生效则写进 `~/.dsh/profiles/web/cordis.patch.yml`）。先在 Web 界面 `Settings -> Models`（或直接在 `cordis.patch.yml`）配好模型，再补上 `model-orchestrator`：
+先在 DSH 的 `Settings → Models` 中配置模型。安装包已插入 `model-orchestrator`，在 `~/.dsh/profiles/web/cordis.patch.yml` 中按 `id` 覆盖即可。若旧配置已有同名 `insert`，请保留角色和参数，改用下方结构。每次覆盖会替换整个 `config`。跨 profile 共用的 `~/.dsh/cordis.patch.yml` 加载得更晚，可能覆盖这里的设置。参见[完整示例](../examples/model-orchestrator.patch.yml)。
 
 ```yaml
 # 可选关掉内置 plan-mode（其工具为 exit_plan_mode，与 delegate_execution 不重名），避免两套规划流程并存
 - id: plan-mode
   disabled: true
 
-- insert:
-    - id: model-orchestrator
-      name: dsh-model-orchestrator
-      config:
-        planner:
-          provider: my-provider
-          model: strong-planner-model
-          reasoningEffort: high
-        executors:
-          fast:
-            provider: my-provider
-            model: fast-executor-model
-            reasoningEffort: low
-            description: "高频读写、构建与跑单测"
-          standard:
-            provider: my-provider
-            model: balanced-executor-model
-            reasoningEffort: medium
-            description: "多文件常规实现"
-        defaultExecutor: fast
-        # 可选：配置只读审查角色后会自动注册 request_review 工具
-        reviewer:
-          provider: my-provider
-          model: reviewer-model
-          reasoningEffort: medium
-        reviewCadence: 15
-        maxAllowedReviewCadence: 50
-        maxReviewSteps: 8
-        failureHandbackThreshold: 2
-        reviewOnUserMessage: true
-        tracePath: ~/.dsh/orchestrator-trace.jsonl
+- id: model-orchestrator
+  config:
+    planner:
+      provider: my-provider
+      model: strong-planner-model
+      reasoningEffort: high
+    executors:
+      fast:
+        provider: my-provider
+        model: fast-executor-model
+        reasoningEffort: low
+        description: "高频读写、构建与跑单测"
+      standard:
+        provider: my-provider
+        model: balanced-executor-model
+        reasoningEffort: medium
+        description: "多文件常规实现"
+    defaultExecutor: fast
+    # 可选：配置只读审查角色后会自动注册 request_review 工具
+    reviewer:
+      provider: my-provider
+      model: reviewer-model
+      reasoningEffort: medium
+    reviewCadence: 15
+    maxAllowedReviewCadence: 50
+    maxReviewSteps: 8
+    failureHandbackThreshold: 2
+    reviewOnUserMessage: true
+    tracePath: ~/.dsh/orchestrator-trace.jsonl
 ```
 
 只有一个执行模型时，也可以不写 `executors`，直接用单数简写 `executor: { provider, model, reasoningEffort? }`。
@@ -170,7 +168,7 @@ dsh --profile web --dump-config
 dsh web
 ```
 
-跑批处理或自动化评测可直接用 `headless` 模式：
+批处理或自动化评测使用 `headless` 时，也要在对应 profile 中安装和配置插件。
 
 ```bash
 dsh headless --permission-mode workspace-write --approval-policy never "修复失败的单元测试"
