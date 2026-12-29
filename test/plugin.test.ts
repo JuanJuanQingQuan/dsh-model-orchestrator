@@ -1,3 +1,5 @@
+import { Service } from '@deepseek-ai/cordis';
+import { ModelOrchestratorController } from '../src/index.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -526,4 +528,30 @@ test('validateRoleAgainstCatalog rejects unsupported reasoningEffort and formatS
   };
   const report = formatStatusReport(surface, 's-metrics', 'orch');
   assert.match(report, /Metrics : steps=4, llmTime=12\.5s, cacheHit=80\.0%, out=1500/);
+});
+
+test('ModelOrchestratorController enters standby mode when mounted without roles', async () => {
+  const warnings: string[] = [];
+  let registeredTools = 0;
+  const ctx: any = {
+    root: {},
+    reflect: { provide: () => {} },
+    scope: { effect: () => {}, on: () => {}, update: () => {} },
+    provide: () => {},
+    on: () => {},
+    effect: () => {},
+    logger: { warn: (msg: string) => warnings.push(msg) },
+    tools: {
+      register: () => { registeredTools++; return () => {}; },
+      guard: () => { registeredTools++; },
+    },
+    systemPrompt: { section: () => { registeredTools++; } },
+    agents: { get: () => undefined },
+  };
+  ctx.root = ctx;
+  const ctrl = new ModelOrchestratorController(ctx, {} as any);
+  assert.equal(ctrl.configured, false);
+  await (ctrl as any)[Service.init]();
+  assert.equal(registeredTools, 0);
+  assert.ok(warnings.some((w) => w.includes('standby')));
 });

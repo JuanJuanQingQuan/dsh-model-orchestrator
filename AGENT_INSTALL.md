@@ -26,14 +26,17 @@ Propose a concise configuration using **only** provider/model IDs and `reasoning
   2. Exact `planner` / `executors` / optional `reviewer` bindings and `reasoningEffort` tiers;
   3. Whether to disable built-in `plan-mode` and whether to enable `tracePath` (`~/.dsh/orchestrator-trace.jsonl`).
 
-## 3. Build & Register Plugin
+## 3. Install Standard DSH Bundle
 
 ```bash
-npm install --legacy-peer-deps
-npm run build
-npm test
-dsh plugin --profile <profile> add /absolute/path/to/dsh-model-orchestrator
+# Install directly from GitHub (recommended; exposes the bundle in Web -> Plugins)
+dsh plugin --profile <profile> add -w github:JuanJuanQingQuan/dsh-model-orchestrator
+
+# Or install from a local checkout
+dsh plugin --profile <profile> add -w file:/absolute/path/to/dsh-model-orchestrator
 ```
+
+> Pass `-w` on workspace-backed DSH profiles to avoid `ERR_PNPM_ADDING_TO_ROOT`. The bundle's own `cordis.patch.yml` inserts `id: model-orchestrator`, so step 4 only needs to override `config` by `id: model-orchestrator`.
 
 If `dsh plugin add` fails with `ERR_PNPM_ADDING_TO_ROOT` on workspace-backed DSH profiles, load the built entry directly in `cordis.patch.yml` (`name: /absolute/path/to/dsh-model-orchestrator/dist/index.js`) and symlink the host DSH `@deepseek-ai` peer scope so ESM imports resolve against the running DSH installation:
 

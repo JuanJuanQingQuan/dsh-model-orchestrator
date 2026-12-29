@@ -62,9 +62,11 @@ flowchart TB
 ### 编译并安装插件到目标 Profile
 
 ```bash
-npm install --legacy-peer-deps
-npm run build
-dsh plugin --profile web add /absolute/path/to/dsh-model-orchestrator
+# 直接从 GitHub 安装（自动出现在 Web 端 Plugins 页面）
+dsh plugin --profile web add -w github:JuanJuanQingQuan/dsh-model-orchestrator
+
+# 或从本地目录安装
+dsh plugin --profile web add -w file:/absolute/path/to/dsh-model-orchestrator
 ```
 
 > 若目标 profile 包含 `pnpm-workspace.yaml` 导致 `dsh plugin add` 报 `ERR_PNPM_ADDING_TO_ROOT`，可直接把构建目录挂入 `cordis.patch.yml`（`name: /absolute/path/to/dsh-model-orchestrator/dist/index.js`），并将 DSH 宿主的 `node_modules/@deepseek-ai` 软链到插件 `node_modules/@deepseek-ai` 下，详见 [AGENT_INSTALL.md](AGENT_INSTALL.md)。
@@ -78,37 +80,35 @@ DSH 启动时会自动读取 `~/.dsh/cordis.patch.yml`（全局生效；只对 W
 - id: plan-mode
   disabled: true
 
-- insert:
-    - id: model-orchestrator
-      name: dsh-model-orchestrator
-      config:
-        planner:
-          provider: <your-planner-provider>
-          model: <your-planner-model>
-          # 建议显式配置思考档位；若同时配了深度 reviewer，planner 用 low/medium 可避免单步超长思考与重复审查
-          reasoningEffort: low
-        executors:
-          fast:
-            provider: <your-fast-executor-provider>
-            model: <your-fast-executor-model>
-            reasoningEffort: high
-            description: "主力高频编码、批量读取、构建与单测执行"
-          light:
-            provider: <your-light-executor-provider>
-            model: <your-light-executor-model>
-            reasoningEffort: low
-            description: "轻量快速局部修改与日志提取"
-        defaultExecutor: fast
-        reviewer:
-          provider: <your-reviewer-provider>
-          model: <your-reviewer-model>
-          reasoningEffort: high
-          description: "只读深度审查（契约、逻辑、并发与安全 P0-P2）"
-        reviewCadence: 15
-        maxReviewSteps: 8
-        failureHandbackThreshold: 2
-        reviewOnUserMessage: true
-        tracePath: ~/.dsh/orchestrator-trace.jsonl
+- id: model-orchestrator
+  config:
+    planner:
+      provider: <your-planner-provider>
+      model: <your-planner-model>
+      # 建议显式配置思考档位；若同时配了深度 reviewer，planner 用 low/medium 可避免单步超长思考与重复审查
+      reasoningEffort: low
+    executors:
+      fast:
+        provider: <your-fast-executor-provider>
+        model: <your-fast-executor-model>
+        reasoningEffort: high
+        description: "主力高频编码、批量读取、构建与单测执行"
+      light:
+        provider: <your-light-executor-provider>
+        model: <your-light-executor-model>
+        reasoningEffort: low
+        description: "轻量快速局部修改与日志提取"
+    defaultExecutor: fast
+    reviewer:
+      provider: <your-reviewer-provider>
+      model: <your-reviewer-model>
+      reasoningEffort: high
+      description: "只读深度审查（契约、逻辑、并发与安全 P0-P2）"
+    reviewCadence: 15
+    maxReviewSteps: 8
+    failureHandbackThreshold: 2
+    reviewOnUserMessage: true
+    tracePath: ~/.dsh/orchestrator-trace.jsonl
 ```
 
 只有一个执行模型时，可直接把 `executors` 换成 `executor: { provider, model, reasoningEffort? }`。

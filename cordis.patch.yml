@@ -1,0 +1,6 @@
+# Standard DeepSeek Harness bundle patch layer for dsh-model-orchestrator.
+# Configure `planner`, `executor` / `executors`, and optional `reviewer` in your
+# $DSH_HOME/cordis.patch.yml (or profile cordis.patch.yml) targeting `id: model-orchestrator`.
+- insert:
+    - id: model-orchestrator
+      name: dsh-model-orchestrator

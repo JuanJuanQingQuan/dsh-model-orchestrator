@@ -60,15 +60,17 @@ See the full playbook in [AGENT_INSTALL.md](AGENT_INSTALL.md).
 
 ## Quick Start
 
-### 1. Build & Install into a DSH Profile
+### 1. Install into a DSH Profile (Standard DSH Bundle)
 
 ```bash
-npm install --legacy-peer-deps
-npm run build
-dsh plugin --profile web add /absolute/path/to/dsh-model-orchestrator
+# Install directly from GitHub (shows up in Web UI -> Plugins)
+dsh plugin --profile web add -w github:JuanJuanQingQuan/dsh-model-orchestrator
+
+# Or install from a local checkout
+dsh plugin --profile web add -w file:/absolute/path/to/dsh-model-orchestrator
 ```
 
-> If `dsh plugin add` fails with `ERR_PNPM_ADDING_TO_ROOT` on workspace-backed profiles, point `cordis.patch.yml` directly at `/absolute/path/to/dsh-model-orchestrator/dist/index.js` and symlink the host DSH `node_modules/@deepseek-ai` directory into the plugin's `node_modules/@deepseek-ai`. See [AGENT_INSTALL.md](AGENT_INSTALL.md).
+> Note: `-w` is required on workspace-backed DSH profiles so pnpm adds the plugin to the profile root. If installed before configuring roles, the plugin boots in safe standby mode until you configure `id: model-orchestrator` below.
 
 ### 2. Add to `~/.dsh/cordis.patch.yml`
 
@@ -79,37 +81,35 @@ DSH loads `~/.dsh/cordis.patch.yml` automatically across profiles (or use `~/.ds
 - id: plan-mode
   disabled: true
 
-- insert:
-    - id: model-orchestrator
-      name: dsh-model-orchestrator
-      config:
-        planner:
-          provider: <your-planner-provider>
-          model: <your-planner-model>
-          # Explicit reasoningEffort avoids unbounded single-step thinking; with a dedicated reviewer, low/medium keeps Lead fast and non-duplicative
-          reasoningEffort: low
-        executors:
-          fast:
-            provider: <your-fast-executor-provider>
-            model: <your-fast-executor-model>
-            reasoningEffort: high
-            description: "primary high-throughput coding, scans, builds, and tests"
-          light:
-            provider: <your-light-executor-provider>
-            model: <your-light-executor-model>
-            reasoningEffort: low
-            description: "lightweight scoped edits and log extraction"
-        defaultExecutor: fast
-        reviewer:
-          provider: <your-reviewer-provider>
-          model: <your-reviewer-model>
-          reasoningEffort: high
-          description: "read-only deep review (contracts, logic, concurrency, security)"
-        reviewCadence: 15
-        maxReviewSteps: 8
-        failureHandbackThreshold: 2
-        reviewOnUserMessage: true
-        tracePath: ~/.dsh/orchestrator-trace.jsonl
+- id: model-orchestrator
+  config:
+    planner:
+      provider: <your-planner-provider>
+      model: <your-planner-model>
+      # Explicit reasoningEffort avoids unbounded single-step thinking; with a dedicated reviewer, low/medium keeps Lead fast and non-duplicative
+      reasoningEffort: low
+    executors:
+      fast:
+        provider: <your-fast-executor-provider>
+        model: <your-fast-executor-model>
+        reasoningEffort: high
+        description: "primary high-throughput coding, scans, builds, and tests"
+      light:
+        provider: <your-light-executor-provider>
+        model: <your-light-executor-model>
+        reasoningEffort: low
+        description: "lightweight scoped edits and log extraction"
+    defaultExecutor: fast
+    reviewer:
+      provider: <your-reviewer-provider>
+      model: <your-reviewer-model>
+      reasoningEffort: high
+      description: "read-only deep review (contracts, logic, concurrency, security)"
+    reviewCadence: 15
+    maxReviewSteps: 8
+    failureHandbackThreshold: 2
+    reviewOnUserMessage: true
+    tracePath: ~/.dsh/orchestrator-trace.jsonl
 ```
 
 For a single executor, pass `executor: { provider, model, reasoningEffort? }` instead of `executors`.

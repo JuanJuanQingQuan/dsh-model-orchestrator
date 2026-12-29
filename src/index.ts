@@ -194,6 +194,7 @@ export class ModelOrchestratorController extends Service {
   static inject = ['tools', 'systemPrompt', 'agents'];
 
   declare public ctx: ContextLike;
+  public readonly configured: boolean;
   public readonly baseConfig: ResolvedModelOrchestratorConfig;
   public readonly overridesFilePath: string | null;
   public overrides: RoleOverridePatch;
@@ -205,8 +206,24 @@ export class ModelOrchestratorController extends Service {
   private readonly sessionMetrics: Map<string, SessionMetricsSnapshot>;
   private reviewToolDispose: (() => void) | null;
 
-  constructor(ctx: ContextLike, rawConfig: ModelOrchestratorConfig) {
+  constructor(ctx: ContextLike, rawConfig?: ModelOrchestratorConfig) {
     super(ctx, 'modelOrchestrator');
+    const isEmpty = rawConfig == null || (typeof rawConfig === 'object' && !Array.isArray(rawConfig) && Object.keys(rawConfig).length === 0);
+    this.states = new Map();
+    this.stepStartTimes = new Map();
+    this.lastModelRoutes = new Map();
+    this.sessionMetrics = new Map();
+    this.reviewToolDispose = null;
+    if (isEmpty) {
+      this.configured = false;
+      this.baseConfig = undefined as unknown as ResolvedModelOrchestratorConfig;
+      this.overridesFilePath = null;
+      this.overrides = {};
+      this.config = undefined as unknown as ResolvedModelOrchestratorConfig;
+      this.writeToolSet = new Set();
+      return;
+    }
+    this.configured = true;
     this.baseConfig = resolveConfig(rawConfig);
     this.overridesFilePath = this.baseConfig.overridesPath === undefined
       ? (typeof ctx.dshHomePath === 'function' ? ctx.dshHomePath('orchestrator-overrides.json') : null)
@@ -214,11 +231,6 @@ export class ModelOrchestratorController extends Service {
     this.overrides = loadOverridesFile(this.overridesFilePath, ctx.logger) ?? {};
     this.config = applyConfigOverrides(this.baseConfig, this.overrides);
     this.writeToolSet = new Set(this.config.writeTools);
-    this.states = new Map();
-    this.stepStartTimes = new Map();
-    this.lastModelRoutes = new Map();
-    this.sessionMetrics = new Map();
-    this.reviewToolDispose = null;
   }
 
   getSessionMetrics(sessionId: string): SessionMetricsSnapshot | null {
@@ -748,6 +760,12 @@ export class ModelOrchestratorController extends Service {
 
   async [Service.init](): Promise<void> {
     const ctx = this.ctx;
+    if (!this.configured) {
+      ctx.logger?.warn?.(
+        '[model-orchestrator] standby: no planner/executor configured yet. Configure id: model-orchestrator in /cordis.patch.yml to activate.',
+      );
+      return;
+    }
 
     if (this.config.injectGuidance) {
       const order = typeof ctx.systemPrompt.getSectionOrder === 'function'

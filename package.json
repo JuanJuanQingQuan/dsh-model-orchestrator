@@ -26,9 +26,11 @@
       "types": "./dist/trace.d.ts",
       "default": "./dist/trace.js"
     },
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
   },
   "files": [
+    "cordis.patch.yml",
     "dist",
     "examples/**/*.yml",
     "docs/**/*.md",
@@ -42,18 +44,31 @@
     "prepare": "npm run build"
   },
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=22.0.0",
+    "dsh": ">=0.3.0-alpha.1 <0.4.0-0"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "~4.2.1",
-    "@deepseek-ai/dsh-agent": "0.3.x",
-    "@deepseek-ai/dsh-llm": "0.3.x",
-    "@deepseek-ai/dsh-tools": "0.3.x"
+    "@deepseek-ai/cordis": "^4.2.1",
+    "@deepseek-ai/dsh-agent": ">=0.3.0-alpha.1 <0.4.0-0",
+    "@deepseek-ai/dsh-llm": ">=0.3.0-alpha.1 <0.4.0-0",
+    "@deepseek-ai/dsh-tools": ">=0.3.0-alpha.1 <0.4.0-0"
   },
   "dependencies": {},
   "devDependencies": {
     "@types/node": "^22.0.0",
     "typescript": "^5.8.0"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "model-orchestrator",
+    "multi-model"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
 }
