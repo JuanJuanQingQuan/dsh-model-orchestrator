@@ -1,6 +1,7 @@
 {
   "name": "dsh-model-orchestrator",
   "version": "0.1.0",
+  "icon": "./icon.svg",
   "description": "General-purpose shared-trajectory Model Orchestrator plugin for DeepSeek Harness (dsh), written in TypeScript with zero runtime dependencies",
   "type": "module",
   "main": "./dist/index.js",
@@ -30,6 +31,7 @@
   },
   "files": [
     "dist",
+    "icon.svg",
     "examples/**/*.yml",
     "docs/**/*.md",
     "AGENT_INSTALL.md",

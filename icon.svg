@@ -1,0 +1,14 @@
+<svg width="36" height="36" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <rect x="4" y="4" width="28" height="28" rx="8" fill="url(#dsh-model-orchestrator-bg)" fill-opacity="0.92" />
+  <path d="M9.5 18H26.5" stroke="#45D9E7" stroke-width="2" stroke-linecap="round" stroke-opacity="0.9" />
+  <path d="M13 13.5H22.5M20 11L23 13.5L20 16" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+  <path d="M23 22.5H13.5M16 20L13 22.5L16 25" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+  <circle cx="11" cy="18" r="3" fill="#FFFFFF" />
+  <circle cx="25" cy="18" r="2.6" fill="#45D9E7" stroke="#FFFFFF" stroke-width="1.3" />
+  <defs>
+    <linearGradient id="dsh-model-orchestrator-bg" x1="18" y1="4" x2="18" y2="32" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#7AC2FF" />
+      <stop offset="1" stop-color="#4A65E8" />
+    </linearGradient>
+  </defs>
+</svg>
