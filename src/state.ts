@@ -4,6 +4,7 @@ export type ModelOrchestratorPhase = 'plan' | 'execute' | 'review';
 
 export interface ModelOrchestratorState {
   phase: ModelOrchestratorPhase;
+  enabled: boolean;
   activeExecutor: string | null;
   execInvocations: number;
   reviewInvocations: number;
@@ -60,9 +61,15 @@ export const PLAN_EXECUTE_EVENT = 'model-orchestrator/state';
  * Every fresh session starts in `plan` (read-only) so the planner model investigates
  * root causes and locks down contracts before any mutating tool can run.
  */
+export function disabledMessage(config: ResolvedModelOrchestratorConfig): string {
+  const hint = config.commandName ? `Run /${config.commandName} on` : 'Use the Web UI';
+  return `Model orchestration is disabled for this session. ${hint} to enable it first.`;
+}
+
 export function createInitialState(config: ResolvedModelOrchestratorConfig): ModelOrchestratorState {
   return {
     phase: 'plan',
+    enabled: config.defaultSessionEnabled,
     activeExecutor: null,
     execInvocations: 0,
     reviewInvocations: 0,
@@ -127,6 +134,9 @@ export function exitPlanMode(
   config: ResolvedModelOrchestratorConfig,
   now = Date.now(),
 ): ExitPlanResult {
+  if (!state.enabled) {
+    return { ok: false, error: disabledMessage(config), state };
+  }
   if (state.phase === 'execute') {
     return {
       ok: false,
@@ -172,6 +182,9 @@ export function requestReview(
   config: ResolvedModelOrchestratorConfig,
   now = Date.now(),
 ): RequestReviewResult {
+  if (!state.enabled) {
+    return { ok: false, error: disabledMessage(config), state };
+  }
   if (!config.reviewer) {
     return { ok: false, error: 'reviewer role is not configured', state };
   }
@@ -215,6 +228,9 @@ export function enterPlanMode(
   config: ResolvedModelOrchestratorConfig,
   now = Date.now(),
 ): EnterPlanResult {
+  if (!state.enabled) {
+    return { ok: false, error: disabledMessage(config), state };
+  }
   if (state.phase === 'plan') {
     return {
       ok: false,
@@ -257,7 +273,7 @@ export function latchReviewDue(
   reason: string,
   noticeText: string,
 ): { latched: boolean; state: ModelOrchestratorState } {
-  if (state.phase === 'plan' || state.reviewDue) {
+  if (!state.enabled || state.phase === 'plan' || state.reviewDue) {
     return { latched: false, state };
   }
   return {
@@ -285,6 +301,7 @@ export function onAssistantStepCompleted(
   now = Date.now(),
 ): AssistantStepResult {
   if (
+    !state.enabled ||
     state.phase === 'plan' ||
     calls.calledEnterPlan ||
     calls.calledExitPlan ||
@@ -359,6 +376,7 @@ export function onToolOutcome(
   config: ResolvedModelOrchestratorConfig,
 ): { latched: boolean; state: ModelOrchestratorState } {
   if (
+    !state.enabled ||
     state.phase !== 'execute' ||
     outcome.isGateDenial ||
     outcome.toolName === config.enterToolName ||
@@ -395,6 +413,8 @@ export function evaluateToolGate(
   config: ResolvedModelOrchestratorConfig,
   writeToolSet: ReadonlySet<string>,
 ): string | undefined {
+  if (!state.enabled) return undefined;
+
   // reviewDue latched in execute or review: refuse every tool except return_to_lead.
   if (state.phase !== 'plan' && state.reviewDue) {
     if (toolName !== config.enterToolName) {
@@ -440,6 +460,7 @@ export function consumePendingNotice(
 export function toEventPayload(state: ModelOrchestratorState): Omit<ModelOrchestratorState, 'lastHandoffAt' | 'pendingNotice'> {
   return {
     phase: state.phase,
+    enabled: state.enabled,
     activeExecutor: state.activeExecutor,
     execInvocations: state.execInvocations,
     reviewInvocations: state.reviewInvocations,
@@ -524,6 +545,26 @@ export function hasSessionHistory(
   return false;
 }
 
+// DSH logs a call before dispatch. A rejected call is not a handoff. Match
+// backwards so reused call IDs in earlier turns cannot erase a successful call.
+export function failedToolCalls(events: readonly unknown[]): Set<unknown> {
+  const failed = new Set<unknown>();
+  const pending = new Set<string>();
+  for (let i = events.length - 1; i >= 0; --i) {
+    const event = events[i] as Record<string, any> | null;
+    if (!event) continue;
+    const data = event.data ?? event;
+    if (event.type === 'tool/result') {
+      const msg = data.message;
+      const id = msg?.toolCallId ?? msg?.source?.callId ?? data.callId ?? data.toolCallId;
+      if (id && (msg?.isError || data.isError || data.error)) pending.add(id);
+    } else if (event.type === 'tool/call' && pending.delete(data.callId ?? data.toolCallId ?? data.id)) {
+      failed.add(event);
+    }
+  }
+  return failed;
+}
+
 /**
  * Reconstruct session phase and counters from transcript events on resume.
  * Supports both legacy `model-orchestrator/state` snapshots and native DSH 0.3.x
@@ -535,6 +576,7 @@ export function replayStateFromEvents(
 ): ModelOrchestratorState {
   let state = createInitialState(config);
   if (!Array.isArray(events)) return state;
+  const failed = failedToolCalls(events);
   for (const rawEvent of events) {
     if (!rawEvent || typeof rawEvent !== 'object') continue;
     const event = rawEvent as Record<string, unknown>;
@@ -548,6 +590,7 @@ export function replayStateFromEvents(
       state = {
         ...state,
         phase: p.phase,
+        ...(typeof p.enabled === 'boolean' ? { enabled: p.enabled } : {}),
         activeExecutor,
         execInvocations:
           typeof p.execInvocations === 'number' && Number.isInteger(p.execInvocations) && p.execInvocations >= 0
@@ -586,6 +629,7 @@ export function replayStateFromEvents(
     }
 
     if (event.type === 'tool/call') {
+      if (!state.enabled || failed.has(event)) continue;
       const data = (event.data ?? event) as Record<string, unknown>;
       const name = data.name;
       const args = parseToolArguments(data.arguments);

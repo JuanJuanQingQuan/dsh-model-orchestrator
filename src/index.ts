@@ -21,9 +21,11 @@ import {
   type CommandControllerSurface,
   type SessionMetricsSnapshot,
 } from './commands.js';
+import { readSessionEvents, saveSessionSwitch, withSessionSwitches } from './session-switch.js';
 import { registerOrchestratorRoutes } from './routes.js';
 import {
   PLAN_EXECUTE_EVENT,
+  disabledMessage,
   consumePendingNotice,
   createInitialState,
   enterPlanMode,
@@ -352,6 +354,9 @@ export class ModelOrchestratorController extends Service {
           order,
           text: (context) => {
             if (!context?.agent || !this.isConfigured || !this.config) return '';
+            const agent = context.agent as { session?: { id?: string } } | null | undefined;
+            const sid = agent?.session?.id;
+            if (sid && !this.getState(sid).enabled) return '';
             return renderPolicyText(this.config);
           },
         });
@@ -367,7 +372,9 @@ export class ModelOrchestratorController extends Service {
   getState(sessionId: string): ModelOrchestratorState {
     let state = this.states.get(sessionId);
     if (!state) {
-      state = createInitialState(this.requireConfig());
+      const session = this.ctx.agents?.get?.(sessionId)?.session;
+      const events = withSessionSwitches(this.ctx, sessionId, session ? readSessionEvents(session) : []);
+      state = replayStateFromEvents(events, this.requireConfig());
       this.states.set(sessionId, state);
     }
     return state;
@@ -551,10 +558,12 @@ export class ModelOrchestratorController extends Service {
         };
       }
       this.setState(target.session, st, false);
-      target.model.select(roleToSelection(this.roleForState(st)));
-      this.writeTrace(sid, 'roles_updated', st, {
-        target: formatRole(this.roleForState(st)),
-      });
+      if (st.enabled) {
+        target.model.select(roleToSelection(this.roleForState(st)));
+        this.writeTrace(sid, 'roles_updated', st, {
+          target: formatRole(this.roleForState(st)),
+        });
+      }
     }
     return nextConfig;
   }
@@ -607,7 +616,9 @@ export class ModelOrchestratorController extends Service {
         };
       }
       this.setState(target.session, safeState, false);
-      target.model.select(roleToSelection(this.roleForState(safeState)));
+      if (safeState.enabled) {
+        target.model.select(roleToSelection(this.roleForState(safeState)));
+      }
     }
     return nextConfig;
   }
@@ -622,6 +633,9 @@ export class ModelOrchestratorController extends Service {
   ): Readonly<ModelRoleConfig> {
     const cfg = this.requireConfig();
     const current = this.getState(agent.session.id);
+    if (!current.enabled) {
+      throw new Error(disabledMessage(cfg));
+    }
     if (targetPhase === 'plan') {
       const next: ModelOrchestratorState = {
         ...current,
@@ -667,11 +681,40 @@ export class ModelOrchestratorController extends Service {
     return role;
   }
 
+  /**
+   * Enable or disable orchestration for a single session without touching global config.
+   * Disabling leaves the user's current model selection untouched; enabling resets the
+   * session to LEAD and selects the configured planner.
+   */
+  setSessionEnabled(agent: AgentLike, enabled: boolean): ModelOrchestratorState {
+    const cfg = this.requireConfig();
+    const current = this.getState(agent.session.id);
+    saveSessionSwitch(this.ctx, agent.session, current.enabled, enabled, () => {
+      agent.model.select(roleToSelection(cfg.planner));
+    });
+    if (current.enabled === enabled) {
+      return current;
+    }
+    const next: ModelOrchestratorState = {
+      ...createInitialState(cfg),
+      enabled,
+      switchCount: current.switchCount,
+      lastReason: enabled ? 'session_enabled' : 'session_disabled',
+    };
+    this.setState(agent.session, next);
+    this.stepStartTimes.delete(agent.session.id);
+    this.lastModelRoutes.delete(agent.session.id);
+    this.writeTrace(agent.session.id, enabled ? 'session_enabled' : 'session_disabled', next, {
+      target: enabled ? formatRole(cfg.planner) : null,
+    });
+    return next;
+  }
+
   initAgent(agent: AgentLike): void {
     if (!this.isConfigured || !this.config) return;
     const cfg = this.config;
     const session = agent.session;
-    const events = Array.isArray(session.events) ? session.events : null;
+    const events = withSessionSwitches(this.ctx, session.id, readSessionEvents(session));
     const hasHistory = hasSessionHistory(events, cfg);
     const replayed = hasHistory
       ? replayStateFromEvents(events, cfg)
@@ -679,16 +722,18 @@ export class ModelOrchestratorController extends Service {
     this.states.set(session.id, replayed);
 
     const activeRole = this.roleForState(replayed);
-    if (hasHistory) {
-      agent.model.select(roleToSelection(activeRole));
-    } else if (cfg.initSessionWithPlanner) {
-      agent.model.select(roleToSelection(cfg.planner));
+    if (replayed.enabled) {
+      if (hasHistory) {
+        agent.model.select(roleToSelection(activeRole));
+      } else if (cfg.initSessionWithPlanner) {
+        agent.model.select(roleToSelection(cfg.planner));
+      }
+      this.writeTrace(session.id, 'session_init', replayed, {
+        replayed: hasHistory,
+        target: formatRole(activeRole),
+        reasoningEffort: activeRole.reasoningEffort ?? null,
+      });
     }
-    this.writeTrace(session.id, 'session_init', replayed, {
-      replayed: hasHistory,
-      target: formatRole(activeRole),
-      reasoningEffort: activeRole.reasoningEffort ?? null,
-    });
   }
 
   private async validateConfiguredRolesAtStartup(): Promise<void> {
@@ -950,7 +995,7 @@ export class ModelOrchestratorController extends Service {
           name: cmdName,
           description: 'Inspect or hot-switch Model Orchestrator lead/executor/reviewer models and step cadence',
           input: {
-            hint: '[status | models | planner <p>/<m> [effort] | executor [name] <p>/<m> [effort] | default <name> | reviewer <p>/<m>|off | cadence <n> | phase <lead|execute> | reset]',
+            hint: '[status | on | off | models | planner <p>/<m> [effort] | executor [name] <p>/<m> [effort] | default <name> | reviewer <p>/<m>|off | cadence <n> | phase <lead|execute> | reset]',
           },
           handler: (invocation: { agent?: AgentLike | null; rawInput?: string }) => {
             if (!self.isConfigured || !self.config) {
@@ -994,6 +1039,7 @@ export class ModelOrchestratorController extends Service {
       const cfg = this.config;
 
       let current = this.getState(agent.session.id);
+      if (!current.enabled) return decision;
       if (
         cfg.reviewOnUserMessage &&
         current.phase === 'execute' &&
@@ -1028,6 +1074,7 @@ export class ModelOrchestratorController extends Service {
       const sessionId = exec?.agent?.session?.id;
       if (!sessionId) return;
       const current = this.getState(sessionId);
+      if (!current.enabled) return;
       const isError = Boolean(result?.isError || result?.error || result?.ok === false || result?.kind === 'error');
       const errCode = result?.error?.code ?? result?.info?.code;
       const isGateDenial =
@@ -1054,12 +1101,14 @@ export class ModelOrchestratorController extends Service {
       if (!event || !this.isConfigured || !this.config) return;
       const cfg = this.config;
       if (event.type === 'step/start') {
+        if (!this.getState(session.id).enabled) return;
         const startMs = typeof event.time === 'number' ? event.time : Date.now();
         this.stepStartTimes.set(session.id, startMs);
         return;
       }
       if (event.type !== 'assistant/message') return;
       const current = this.getState(session.id);
+      if (!current.enabled) return;
       const activeRole = this.roleForState(current);
       const msg = getEventMessage(event);
       const usage = extractUsage(event?.data ?? event);

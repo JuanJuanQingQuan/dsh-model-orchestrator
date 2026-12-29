@@ -54,9 +54,10 @@ ln -sfn "$(dirname "$(realpath "$(which dsh)")")/../node_modules/@deepseek-ai" \
 - Run `dsh --profile <profile> --dump-config` to verify YAML merging and `model-orchestrator` config entries.
 - **Important**: `--dump-config` does **not** import plugin modules at runtime. Run a 1-step headless smoke check (`dsh --profile headless --json "Reply OK only."`) and verify:
   1. stderr has **no** `failed to import` / `ERR_MODULE_NOT_FOUND` warning;
-  2. `tracePath` records a `session_init` entry showing the expected `planner` model and `reasoningEffort`.
+  2. When tracing and orchestration are enabled, check `session_init` for the expected planner and reasoning effort. With `defaultSessionEnabled: false`, check that a new session stays OFF until explicitly enabled.
 - Report files modified, backup path, confirmed role bindings, verification output, and the runtime `/orch` commands:
-  - `/orch status` — inspect current phase and bound models
+  - `/orch status` — inspect the current session switch, phase and bound models
+  - `/orch on` and `/orch off` — remember the choice for this session. Set `defaultSessionEnabled: false` under the plugin config for opt-in sessions.
   - `/orch models` — list available `<provider>/<model>` routes
   - `/orch planner|executor|default|reviewer|cadence|phase|reset` — hot-swap without restarting
 - Remind the user to restart any already-running DSH Web/TUI process to pick up the new plugin and patch.

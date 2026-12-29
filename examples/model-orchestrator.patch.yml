@@ -40,6 +40,7 @@
         failureHandbackThreshold: 2        # Latch reviewDue after 2 consecutive tool failures; 0 disables
         reviewOnUserMessage: true          # Latch reviewDue if user sends new input during execute phase
         blockWriteInLead: true             # Block mutating tools in plan (lead) phase; review is always read-only
+        defaultSessionEnabled: true         # Set false to enable individual sessions on demand with /orch on
         initSessionWithPlanner: true
         injectGuidance: true
         tracePath: ~/.dsh/orchestrator-trace.jsonl

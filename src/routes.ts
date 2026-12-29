@@ -1,3 +1,4 @@
+import { readSessionEvents, withSessionSwitches } from './session-switch.js';
 import type { ContextLike } from '@deepseek-ai/cordis';
 import type { ModelRoleConfig, ResolvedModelOrchestratorConfig, RoleOverridePatch } from './config.js';
 import type { ModelOrchestratorState } from './state.js';
@@ -27,6 +28,7 @@ export interface RouteControllerSurface {
     targetPhase: 'plan' | 'execute',
     executorArg?: string,
   ): Readonly<ModelRoleConfig>;
+  setSessionEnabled(agent: AgentLike, enabled: boolean): ModelOrchestratorState;
 }
 
 function jsonOk(value: unknown, status = 200): Response {
@@ -75,15 +77,6 @@ function getOptionalService<K extends keyof ContextLike>(
   } catch {
     return undefined;
   }
-}
-
-function readSessionEvents(session: { events?: unknown[]; snapshotEvents?: () => unknown[] } | null | undefined): unknown[] {
-  if (!session) return [];
-  if (typeof session.snapshotEvents === 'function') {
-    const snap = session.snapshotEvents();
-    return Array.isArray(snap) ? snap : [];
-  }
-  return Array.isArray(session.events) ? session.events : [];
 }
 
 async function validatePatchRoles(ctx: ContextLike, patch: RoleOverridePatch): Promise<void> {
@@ -202,7 +195,7 @@ export function registerOrchestratorRoutes(controller: RouteControllerSurface): 
             }
 
             const liveState = isLive ? controller.getState(sessionId) : null;
-            const folded = foldSessionOrchestration(events, controller.config, liveState);
+            const folded = foldSessionOrchestration(withSessionSwitches(ctx, sessionId, events), controller.config, liveState);
             return jsonOk({
               configured: true,
               sessionId,
@@ -249,6 +242,24 @@ export function registerOrchestratorRoutes(controller: RouteControllerSurface): 
                 configured: controller.isConfigured,
                 config: nextConfig,
                 hasOverrides: controller.hasActiveOverrides(),
+              });
+            }
+
+            if (type === 'set_enabled') {
+              if (!controller.isConfigured) {
+                return jsonErr('not_configured', 'Model Orchestrator is not configured yet', 400);
+              }
+              if (!sessionId || !agent) {
+                return jsonErr('session_offline', 'Active live session agent is required to toggle orchestration', 409);
+              }
+              if (typeof body.enabled !== 'boolean') {
+                return jsonErr('bad_request', 'enabled must be a boolean', 400);
+              }
+              const nextState = controller.setSessionEnabled(agent, body.enabled);
+              return jsonOk({
+                sessionId,
+                enabled: nextState.enabled,
+                phase: nextState.phase,
               });
             }
 

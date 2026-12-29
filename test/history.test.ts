@@ -194,6 +194,51 @@ test('foldSessionOrchestration handles legacy events, liveState override, and bl
   assert.equal(live.currentState.phase, 'review');
   assert.equal(live.currentState.activeModel, 'rev-p/rev-m (high)');
   assert.equal(live.currentState.activeRoleLabel, 'REVIEW');
+
+  // Legacy snapshots carry the session-level enable flag so cold replays match live state.
+  const legacyDisabled = foldSessionOrchestration(
+    [{ type: PLAN_EXECUTE_EVENT, seq: 1, payload: { phase: 'plan', enabled: false } }],
+    CFG,
+  );
+  assert.equal(legacyDisabled.currentState.enabled, false);
+  assert.equal(legacyDisabled.currentState.activeRoleLabel, 'OFF');
+
+  const legacyEnabled = foldSessionOrchestration(
+    [{ type: PLAN_EXECUTE_EVENT, seq: 1, payload: { phase: 'plan', enabled: true } }],
+    CFG,
+  );
+  assert.equal(legacyEnabled.currentState.enabled, true);
+  assert.equal(legacyEnabled.currentState.activeRoleLabel, 'LEAD');
+});
+
+test('foldSessionOrchestration excludes OFF steps and ignores explicitly failed handoffs', () => {
+  const events = [
+    { type: 'step/start', seq: 1, time: 100 },
+    { type: 'assistant/message', seq: 2, time: 130, data: { usage: { inputTokens: 10, cacheReadTokens: 20, outputTokens: 3 } } },
+    { type: PLAN_EXECUTE_EVENT, seq: 3, payload: { phase: 'plan', enabled: false } },
+    { type: 'step/start', seq: 4, time: 200 },
+    { type: 'assistant/message', seq: 5, time: 290, data: { usage: { inputTokens: 100, cacheReadTokens: 200, outputTokens: 30 } } },
+    { type: 'tool/call', seq: 6, data: { name: 'delegate_execution', arguments: '{"brief":"while off"}' } },
+    { type: PLAN_EXECUTE_EVENT, seq: 7, payload: { phase: 'plan', enabled: true } },
+    { type: 'tool/call', seq: 8, data: { callId: 'failed', name: 'delegate_execution', arguments: '{"brief":"failed attempt"}' } },
+    { type: 'tool/result', seq: 9, data: { message: { toolCallId: 'failed', isError: true } } },
+    { type: 'step/start', seq: 10, time: 300 },
+    { type: 'assistant/message', seq: 11, time: 340, data: { usage: { inputTokens: 20, cacheReadTokens: 40, outputTokens: 6 } } },
+  ];
+
+  const snapshot = foldSessionOrchestration(events, CFG);
+  assert.equal(snapshot.currentState.activeRoleLabel, 'LEAD');
+  assert.equal(snapshot.currentState.switchCount, 0);
+  assert.deepEqual(snapshot.handoffs, []);
+  assert.deepEqual(snapshot.steps.map(({ seq, phase }) => ({ seq, phase })), [
+    { seq: 2, phase: 'plan' },
+    { seq: 11, phase: 'plan' },
+  ]);
+  assert.equal(snapshot.totalSteps, 2);
+  assert.equal(snapshot.totalDurationMs, 70);
+  assert.equal(snapshot.totalUncachedInputTokens, 30);
+  assert.equal(snapshot.totalCacheReadTokens, 60);
+  assert.equal(snapshot.totalOutputTokens, 9);
 });
 
 test('readGlobalTraceSummary aggregates JSONL, tolerates corrupt lines, handles missing/unconfigured', () => {

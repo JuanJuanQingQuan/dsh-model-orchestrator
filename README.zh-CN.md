@@ -17,7 +17,7 @@
 ```mermaid
 flowchart TB
     Init["agent/created"] --> Sel["agent.model.select(planner)<br/>(默认进入 LEAD)"]
-    SP["ctx.systemPrompt.section()<br/>严格静态策略"] -. "全程不变" .-> Step["模型 Step"]
+    SP["ctx.systemPrompt.section()<br/>严格静态策略"] -. "启用期间静态" .-> Step["模型 Step"]
     Sel --> Step
 
     Step --> |"调用工具"| Gate["ctx.tools.guard()"]
@@ -35,14 +35,14 @@ flowchart TB
 ```
 
 - **不污染核心会话日志**：当前阶段状态只放内存；开启 `tracePath` 后单独写入 JSONL 成本账本。
-- **静态前缀、动态尾部**：所有阶段变更与复查提醒都只通过只追加消息传递，尽量保住前缀 KV Cache。
+- **静态前缀、动态尾部**：阶段变更与复查提醒通过工具结果和尾部 notice 传递。启用或关闭编排可能改变提示前缀，影响前缀 KV Cache。
 
 完整的三阶段状态机、前缀 KV Cache 时序图和按智能需求拆分的设计理念见：[docs/DESIGN.zh-CN.md](docs/DESIGN.zh-CN.md) | [docs/DESIGN.md](docs/DESIGN.md)。
 
 ## 核心能力
 
 - **同轨迹无损接力，不挑厂商**：支持 DSH 里配置的任意模型组合。所有角色共用同一条会话历史与静态工具表，既避开了独立子窗口的摘要丢细节问题，又能保住各自的前缀 KV Cache。
-- **用户照常提问，后台自动切换**：无需在提问里写任何模式名或工具名。新会话默认落在只读 `plan` 态，写文件工具被 `ctx.tools.guard()` 硬拦截；强模型看完源码后自然调用 `delegate_execution` 附带 `<brief>` 交棒给执行模型。
+- **用户照常提问，后台自动切换**：无需在提问里写任何模式名或工具名。启用的会话默认落在只读 `plan` 态，写文件工具被 `ctx.tools.guard()` 硬拦截；强模型看完源码后自然调用 `delegate_execution` 附带 `<brief>` 交棒给执行模型。
 - **硬门控防跑偏（`reviewDue` + `PlanHandback`）**：执行步数触达 `reviewCadence`（默认 `15` 步）、工具连续报错达 `failureHandbackThreshold`（默认 `2` 次）或用户中途插话时，自动锁死除 `return_to_lead` 外的全部工具要求汇报；假如模型无视门控只回纯文本，`PlanHandback` 会直接强切回强模型。
 - **支持多档执行模型、只读审查员与角色级 `reasoningEffort` 分档**：可配单个 `executor`，也可配 `executors` 按任务轻重选档位，还可加配只读 `reviewer`（自动注册 `request_review`）。建议为每个角色显式指定 `reasoningEffort`（尤其是配置了深度 `reviewer` 时，让 `planner` 跑轻量快调度档 `low`/`medium`、`reviewer` 跑 `high`，既避免单步无上限长思考撞流空闲超时，也从根源消除 LEAD 与 REVIEWER 重复深度推理），启动期与 `/orch` 热换均会按模型目录校验 `reasoningEffort` 合法性。
 - **内置 DSH Web 可视化面板与 `/orch` 热切换**：左侧边栏挂载**模型编排**全局面板（支持零配置待机引导、角色与门控实时保存、一键恢复初始 YAML、跨会话 `tracePath` 账本统计），每个会话顶部在 `Chat` / `Trajectory` 旁挂载**编排状态**标签页（实时查看当前阶段、步数进度、连续报错、`reviewDue` 门控横幅、手动切阶段及完整交接时间线），聊天框内也可随时用 `/orch` 零 Token 热换模型。
@@ -133,10 +133,11 @@ dsh web
 
 ## 运行时用 `/orch` 命令热换模型
 
-在 DSH Web 或 TUI 聊天框里直接输入 `/orch`，无需改 YAML 或重启即可实时查看、切换各角色绑定（由宿主直接执行，零 Token 开销，会自动校验 `ctx.llm` 模型目录并原子写入 `$DSH_HOME/orchestrator-overrides.json`）：
+在 DSH Web 或 TUI 聊天框里输入 `/orch`，无需改 YAML 或重启即可查看、切换会话编排与角色绑定。角色覆盖项会校验模型目录并写入 `$DSH_HOME/orchestrator-overrides.json`：
 
 ```text
-/orch status                                        查看当前会话阶段、步数与绑定模型
+/orch on | off                                      启用或关闭当前会话编排（别名 enable | disable）
+/orch status                                        查看当前会话开关、阶段、步数与绑定模型
 /orch models                                        列出当前 DSH 已挂载的全部 <provider>/<model>
 /orch planner <provider>/<model> [effort]           热切换规划模型
 /orch executor [档位名] <provider>/<model> [effort] 修改默认执行模型或新增、更新命名档位
@@ -146,6 +147,22 @@ dsh web
 /orch phase <lead|plan|execute> [档位名]            手动翻转当前会话阶段
 /orch reset                                         清空持久化覆盖项并恢复 YAML 初始配置
 ```
+
+### 只在需要时开启编排
+
+默认情况下，新会话会启用编排。如果只想在复杂任务里使用，在插件的 `config` 下设置 `defaultSessionEnabled: false`，保留原有角色配置。进入在线会话后，使用 `/orch on`、`/orch off` 或 Web 的「编排状态」标签页切换。
+
+| 操作 | 当前会话的变化 |
+| --- | --- |
+| 关闭 | 保留当前模型。插件停止注入策略、拦截普通工具和统计步骤。交接工具仍然注册，但会拒绝调用。其他插件的限制照常生效。 |
+| 从关闭切换到开启 | 选择 Planner，回到 `LEAD`，重置阶段步数、连续失败计数和复查锁。 |
+| 已开启时重复开启 | 保留当前阶段、模型和预算。 |
+
+每个会话的开关及其在轨迹中的位置单独保存在 `$DSH_HOME/orchestrator-sessions/`。重启后恢复同一个会话，手动选择仍生效。它不依赖 `tracePath`，也不会被 `/orch reset` 清除。插件不会把开关写进 DSH 核心日志。若宿主未提供 `dshHomePath`，切换会报错并保持原状态。工具调用本身无法开启编排。
+
+`initSessionWithPlanner` 只控制新会话的初始选模，`injectGuidance` 只控制策略提示。若使用 `config: {}`，请先在全局面板配置角色。
+
+**验证会话隔离**。设置默认关闭后，打开 A、B 两个会话。只在 A 执行 `/orch on` 和 `/orch phase execute`，再执行一次 `/orch on`。用 `/orch status` 确认 A 仍为 `EXECUTE`，B 仍为 `OFF`。在 Web 里关闭 A，重启并恢复 A，确认仍为 `OFF`。再次开启应回到 `LEAD`。
 
 其他 DSH 插件也可以直接调用 `ctx.modelOrchestrator.updateRoles(patch, { agent })` 与 `ctx.modelOrchestrator.resetRoles({ agent })`。
 
@@ -170,8 +187,9 @@ dsh web
 | `reviewToolName` | 否 | `request_review` | 切换到 `reviewer` 的工具名 |
 | `commandName` | 否 | `'orch'` | Web/TUI 注册的斜杠命令名（设为 `false` 可关闭） |
 | `overridesPath` | 否 | `$DSH_HOME/orchestrator-overrides.json` | `/orch` 运行时覆盖项的持久化文件路径（设为 `false` 可关闭） |
+| `defaultSessionEnabled` | 否 | `true` | 布尔值，会话编排默认开关；设为 `false` 可按会话启用 |
 | `initSessionWithPlanner` | 否 | `true` | 新会话创建时自动选中 `planner` |
-| `injectGuidance` | 否 | `true` | 自动注入静态 `model-orchestrator:policy` 系统提示段落（保活前缀 KV Cache） |
+| `injectGuidance` | 否 | `true` | 启用时注入 `model-orchestrator:policy` 系统提示段落 |
 | `tracePath` | 否 | `null` | JSONL 观测日志路径（支持 `~/`） |
 
 > **待机模式（`config: {}`）**：插件包内置的 [`cordis.patch.yml`](cordis.patch.yml) 默认配置为 `config: {}`（零开销待机模式），直到通过 `cordis.patch.yml`、`/orch` 命令或 Web GUI 左侧「模型编排」面板完成 `planner` 与 `executor`/`executors` 绑定后正式接管会话编排。

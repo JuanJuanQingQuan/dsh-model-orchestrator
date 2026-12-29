@@ -135,6 +135,7 @@ const EN_DICT: Record<string, string> = {
   'session.phase.lead': 'LEAD',
   'session.phase.execute': 'EXECUTE',
   'session.phase.review': 'REVIEW',
+  'session.phase.off': 'OFF',
   'session.live': 'Live',
   'session.offline': 'History / Offline',
   'session.activeModel': 'Active model',
@@ -142,6 +143,7 @@ const EN_DICT: Record<string, string> = {
   'session.budget.lead': 'LEAD phase — ready for decisions and delegation.',
   'session.budget.executeUnlimited': 'Review cadence disabled (0).',
   'session.budget.reviewUnlimited': 'Review steps unlimited (0).',
+  'session.budget.off': 'Paused — enable orchestration to track step budgets.',
   'session.failures': 'Consecutive failures',
   'session.reviewDue.title': 'Review checkpoint latched (reviewDue)',
   'session.reviewDue.desc': 'Reason: {reason}. All tools except return_to_lead are gated until a structured report is submitted.',
@@ -151,6 +153,8 @@ const EN_DICT: Record<string, string> = {
   'session.manual.executor': 'Executor',
   'session.manual.refresh': 'Refresh',
   'session.manual.offlineHint': 'Historical offline session — send a new message to activate live switching.',
+  'session.enable': 'Enable orchestration',
+  'session.disable': 'Disable orchestration',
   'session.metrics.title': 'Session Metrics & Phase Breakdown',
   'session.metrics.steps': 'Total Steps',
   'session.metrics.switches': 'Phase Switches',
@@ -199,6 +203,7 @@ const EN_DICT: Record<string, string> = {
   'session.state.summary.plan': 'Lead/Planner is thinking, planning, and deciding when to delegate.',
   'session.state.summary.execute': 'Executor ({exec}) is running scoped implementation and verification steps.',
   'session.state.summary.review': 'Reviewer is performing read-only contract, logic, and security checks.',
+  'session.state.summary.off': 'Orchestration is off. This plugin leaves the current model and ordinary tools unchanged.',
   'session.state.lastHandoff': 'Last handoff: {time}',
   'session.state.lastReason': 'Reason: {reason}',
   'session.state.totalSteps': 'Total steps: {n}',
@@ -337,6 +342,7 @@ const ZH_DICT: Record<string, string> = {
   'session.phase.lead': 'LEAD',
   'session.phase.execute': 'EXECUTE',
   'session.phase.review': 'REVIEW',
+  'session.phase.off': '已关闭',
   'session.live': '实时在线',
   'session.offline': '历史 / 离线',
   'session.activeModel': '当前生效模型',
@@ -344,6 +350,7 @@ const ZH_DICT: Record<string, string> = {
   'session.budget.lead': 'LEAD 阶段 — 负责决策与任务委派。',
   'session.budget.executeUnlimited': '未启用周期审查（0）。',
   'session.budget.reviewUnlimited': '审查步数不限制（0）。',
+  'session.budget.off': '已暂停 — 开启编排后恢复步数预算统计。',
   'session.failures': '连续失败计数',
   'session.reviewDue.title': '审查检查点已锁存（reviewDue）',
   'session.reviewDue.desc': '原因：{reason}。除 return_to_lead 外所有工具已被门控，请提交结构化状态报告。',
@@ -353,6 +360,8 @@ const ZH_DICT: Record<string, string> = {
   'session.manual.executor': 'Executor 档位',
   'session.manual.refresh': '刷新',
   'session.manual.offlineHint': '历史离线会话，发送新消息激活后可手动切换阶段。',
+  'session.enable': '开启编排',
+  'session.disable': '关闭编排',
   'session.metrics.title': '会话指标与阶段分布',
   'session.metrics.steps': '总步数',
   'session.metrics.switches': '阶段切换',
@@ -401,6 +410,7 @@ const ZH_DICT: Record<string, string> = {
   'session.state.summary.plan': '当前由 Planner（主控）主导分析与拆解，负责决策何时切给执行器。',
   'session.state.summary.execute': '当前由 Executor（{exec}）按方案执行修改与验证，达到审查步数或连续失败会交回。',
   'session.state.summary.review': '当前由 Reviewer 执行只读审查，检查契约、逻辑与风险。',
+  'session.state.summary.off': '当前会话已关闭编排。插件保留当前模型，普通工具照常使用。',
   'session.state.lastHandoff': '最近交接：{time}',
   'session.state.lastReason': '原因：{reason}',
   'session.state.totalSteps': '累计步数：{n}',
@@ -2738,17 +2748,13 @@ function ChevronIcon(props: { open: boolean }): any {
         const isLive = sessionData?.isLive === true;
         const globalConfig = globalData?.config ?? null;
 
-        const runSwitch = async (targetPhase: 'plan' | 'execute') => {
+        const runSessionAction = async (action: { type: 'set_enabled'; enabled: boolean } |
+          { type: 'switch_phase'; targetPhase: 'plan' | 'execute'; executor?: string }) => {
           if (!sessionId || !isLive || busy) return;
           setBusy(true);
           setActionError(null);
-          const body: any = { type: 'switch_phase', sessionId, targetPhase };
-          if (targetPhase === 'execute') {
-            const chosen = selectedExecutor || currentState?.activeExecutor || globalConfig?.defaultExecutor || '';
-            if (chosen) body.executor = chosen;
-          }
           try {
-            const res = await postApi('api/model-orchestrator/action', body);
+            const res = await postApi('api/model-orchestrator/action', { ...action, sessionId });
             if (!res.ok) {
               setActionError(res.error?.message ?? t('session.action.error'));
             } else {
@@ -2785,6 +2791,7 @@ function ChevronIcon(props: { open: boolean }): any {
         }
 
         if (notFound || (!sessionData && !loading)) {
+          const startsOff = globalConfig?.defaultSessionEnabled === false;
           const plannerText = globalConfig ? formatRoleText(globalConfig.planner) : t('common.na');
           const newCard = h(
             'div',
@@ -2793,9 +2800,11 @@ function ChevronIcon(props: { open: boolean }): any {
               'div',
               { className: 'dmo-card-head' },
               h('h2', { className: 'dmo-card-title' }, t('session.newTitle')),
-              h('span', { className: 'dmo-badge dmo-badge-brand' }, t('session.phase.lead')),
+              h('span', { className: startsOff ? 'dmo-badge dmo-badge-idle' : 'dmo-badge dmo-badge-brand' },
+                t(startsOff ? 'session.phase.off' : 'session.phase.lead')),
             ),
-            h('p', { className: 'dmo-card-desc' }, t('session.newDesc', { model: plannerText })),
+            h('p', { className: 'dmo-card-desc' },
+              startsOff ? t('session.state.summary.off') : t('session.newDesc', { model: plannerText })),
           );
           rootChildren.push(shell(newCard));
           return h('div', { className: 'dmo-root dmo-session-root', style: { isolation: 'isolate' } }, ...rootChildren);
@@ -2822,21 +2831,26 @@ function ChevronIcon(props: { open: boolean }): any {
             ),
           );
         } else {
+          const isEnabled = currentState.enabled !== false;
           const phase: 'plan' | 'execute' | 'review' =
             currentState.phase === 'execute' || currentState.phase === 'review' ? currentState.phase : 'plan';
           const activeExecutor = currentState.activeExecutor ?? null;
           const phasePillText =
-            phase === 'execute'
-              ? 'EXECUTE:' + String(activeExecutor || globalConfig?.defaultExecutor || '')
-              : phase === 'review'
-                ? t('session.phase.review')
-                : t('session.phase.lead');
-          const phasePillClass = phaseBadgeClass(phase);
+            !isEnabled
+              ? t('session.phase.off')
+              : phase === 'execute'
+                ? 'EXECUTE:' + String(activeExecutor || globalConfig?.defaultExecutor || '')
+                : phase === 'review'
+                  ? t('session.phase.review')
+                  : t('session.phase.lead');
+          const phasePillClass = isEnabled ? phaseBadgeClass(phase) : 'dmo-badge-idle';
 
           let budgetText = '';
           let budgetRatio: number | null = null;
           let budgetClass = 'dmo-progress-fill';
-          if (phase === 'execute') {
+          if (!isEnabled) {
+            budgetText = t('session.budget.off');
+          } else if (phase === 'execute') {
             const cadence = typeof currentState.reviewCadence === 'number' ? currentState.reviewCadence : 0;
             if (cadence > 0) {
               const used = typeof currentState.execInvocations === 'number' ? currentState.execInvocations : 0;
@@ -2859,7 +2873,7 @@ function ChevronIcon(props: { open: boolean }): any {
           } else {
             budgetText = t('session.budget.lead');
           }
-          if (currentState.reviewDue === true && phase !== 'plan') {
+          if (isEnabled && currentState.reviewDue === true && phase !== 'plan') {
             budgetClass = 'dmo-progress-fill dmo-progress-fill-error';
           }
 
@@ -2879,13 +2893,17 @@ function ChevronIcon(props: { open: boolean }): any {
           const activeCatalog = globalData?.catalog ?? null;
           const activeModelDisplay = resolveTargetModelDisplay(currentState.activeModel, activeCatalog);
           const stateSummaryText =
-            phase === 'execute'
-              ? t('session.state.summary.execute', { exec: activeExecutor || globalConfig?.defaultExecutor || 'default' })
-              : phase === 'review'
-                ? t('session.state.summary.review')
-                : t('session.state.summary.plan');
+            !isEnabled
+              ? t('session.state.summary.off')
+              : phase === 'execute'
+                ? t('session.state.summary.execute', { exec: activeExecutor || globalConfig?.defaultExecutor || 'default' })
+                : phase === 'review'
+                  ? t('session.state.summary.review')
+                  : t('session.state.summary.plan');
           const stateCardAccent =
-            phase === 'execute' ? 'dmo-card-execute' : phase === 'review' ? 'dmo-card-review' : 'dmo-card-plan';
+            !isEnabled
+              ? ''
+              : phase === 'execute' ? 'dmo-card-execute' : phase === 'review' ? 'dmo-card-review' : 'dmo-card-plan';
 
           const stateCardChildren: any[] = [
             h(
@@ -2900,13 +2918,15 @@ function ChevronIcon(props: { open: boolean }): any {
                   { className: 'dmo-badge ' + (isLive ? 'dmo-badge-success' : 'dmo-badge-idle') },
                   isLive ? t('session.live') : t('session.offline'),
                 ),
-                h('span', { className: 'dmo-muted' }, t('session.activeModel')),
-                h(
-                  'span',
-                  { className: 'dmo-model-name', title: String(currentState.activeModel ?? '') },
-                  activeModelDisplay,
-                ),
-                activeModelDisplay !== String(currentState.activeModel ?? '')
+                isEnabled ? h('span', { className: 'dmo-muted' }, t('session.activeModel')) : null,
+                isEnabled
+                  ? h(
+                      'span',
+                      { className: 'dmo-model-name', title: String(currentState.activeModel ?? '') },
+                      activeModelDisplay,
+                    )
+                  : null,
+                isEnabled && activeModelDisplay !== String(currentState.activeModel ?? '')
                   ? h('span', { className: 'dmo-muted dmo-mono' }, String(currentState.activeModel ?? ''))
                   : null,
               ),
@@ -2963,7 +2983,7 @@ function ChevronIcon(props: { open: boolean }): any {
             ),
           ];
 
-          if (currentState.reviewDue === true) {
+          if (isEnabled && currentState.reviewDue === true) {
             stateCardChildren.push(
               h(
                 'div',
@@ -3004,9 +3024,19 @@ function ChevronIcon(props: { open: boolean }): any {
                   'button',
                   {
                     type: 'button',
-                    className: 'dmo-btn',
+                    className: isEnabled ? 'dmo-btn' : 'dmo-btn dmo-btn-primary',
                     disabled: !isLive || busy,
-                    onClick: () => void runSwitch('plan'),
+                    onClick: () => void runSessionAction({ type: 'set_enabled', enabled: !isEnabled }),
+                  },
+                  isEnabled ? t('session.disable') : t('session.enable'),
+                ),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dmo-btn',
+                    disabled: !isLive || busy || !isEnabled,
+                    onClick: () => void runSessionAction({ type: 'switch_phase', targetPhase: 'plan' }),
                   },
                   t('session.manual.lead'),
                 ),
@@ -3016,7 +3046,7 @@ function ChevronIcon(props: { open: boolean }): any {
                   {
                     id: 'dmo-executor-select',
                     className: 'dmo-select dmo-select-inline',
-                    disabled: !isLive || busy,
+                    disabled: !isLive || busy || !isEnabled,
                     value: currentExecutorValue,
                     onChange: (e: any) => setSelectedExecutor(e?.target?.value ?? ''),
                   },
@@ -3027,8 +3057,8 @@ function ChevronIcon(props: { open: boolean }): any {
                   {
                     type: 'button',
                     className: 'dmo-btn dmo-btn-primary',
-                    disabled: !isLive || busy,
-                    onClick: () => void runSwitch('execute'),
+                    disabled: !isLive || busy || !isEnabled,
+                    onClick: () => void runSessionAction({ type: 'switch_phase', targetPhase: 'execute', executor: currentExecutorValue }),
                   },
                   t('session.manual.execute'),
                 ),
