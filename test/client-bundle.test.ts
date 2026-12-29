@@ -424,6 +424,7 @@ function createLocaleService(initialLocale = 'zh-CN') {
   let revision = 0;
   const subscribers = new Set<() => void>();
   const registrations: Array<{ ns: string; locale: string; dict: Record<string, string> }> = [];
+  const registerCalls: any[][] = [];
   return {
     getLocale() {
       return { active, locales: [], revision };
@@ -436,6 +437,7 @@ function createLocaleService(initialLocale = 'zh-CN') {
       return () => subscribers.delete(fn);
     },
     register(ns: string, localeOrDicts: any, maybeDict?: any) {
+      registerCalls.push(maybeDict !== undefined ? [ns, localeOrDicts, maybeDict] : [ns, localeOrDicts]);
       if (typeof localeOrDicts === 'string') {
         registrations.push({ ns, locale: localeOrDicts, dict: maybeDict ?? {} });
       } else if (localeOrDicts && typeof localeOrDicts === 'object') {
@@ -454,6 +456,7 @@ function createLocaleService(initialLocale = 'zh-CN') {
       return active;
     },
     registrations,
+    registerCalls,
     subscribers,
   };
 }
@@ -545,12 +548,33 @@ test('plugin registers expected slots with dynamic locale labels and cleans up d
   assert.equal((view.label as () => string)(), 'Orchestration');
 
   // Dictionaries registered for both en and zh variants
+  assert.equal(localeSvc.registerCalls.length, 1, 'Canonical 2-arg map register should be called first once');
+  assert.equal(localeSvc.registerCalls[0]!.length, 2, 'First register call should use 2-arg map form');
+  assert.equal(localeSvc.registerCalls[0]![0], 'dsh-model-orchestrator');
   const enReg = localeSvc.registrations.find((r) => r.locale === 'en');
   const zhReg = localeSvc.registrations.find((r) => r.locale === 'zh-CN' || r.locale === 'zh');
   assert.ok(enReg, 'English dictionary should be registered');
   assert.ok(zhReg, 'Chinese dictionary should be registered');
   assert.ok(enReg.dict['nav.sidebarTitle'], 'English dictionary must include nav.sidebarTitle');
   assert.ok(enReg.dict['nav.sessionTab'], 'English dictionary must include nav.sessionTab');
+
+  // Fallback to 3-arg register when 2-arg throws
+  const fallbackCalls: string[] = [];
+  const fallbackLocaleSvc = {
+    getLocale: () => ({ active: 'en', locales: [], revision: 0 }),
+    getSnapshot: () => ({ active: 'en', locales: [], revision: 0 }),
+    subscribe: () => () => {},
+    register(_ns: string, localeOrDicts: any, maybeDict?: any) {
+      if (typeof localeOrDicts !== 'string' || maybeDict === undefined) {
+        throw new Error('2-arg unsupported');
+      }
+      fallbackCalls.push(localeOrDicts);
+      return () => {};
+    },
+  };
+  const fallbackEnv = createMockCtx(fallbackLocaleSvc as any);
+  plugin.apply(fallbackEnv.ctx);
+  assert.deepEqual(fallbackCalls, ['en', 'zh']);
 
   // Disposers execute cleanly
   assert.doesNotThrow(() => {
@@ -1022,4 +1046,75 @@ test('SessionTab resets stale session state on sessionId switch without duplicat
 
     runtime.unmount();
   }
+});
+
+test('SessionTab auto-refreshes live on DSH 0.3.x SessionSnapshot running changes, useTrajectory updates, and ctx.sessions.binding(sessionId).eventSource revisions', async () => {
+  const code = readClientCode();
+  let callCount = 0;
+  let evRevision = 1;
+  const evSubs = new Set<() => void>();
+
+  const runtime = createStatefulReactMock();
+  const { plugin, sandbox } = setupVmEnv(code, runtime.react);
+  const localeSvc = createLocaleService('en');
+  const { ctx, slots } = createMockCtx(localeSvc);
+  ctx.sessions = {
+    binding(sid: string) {
+      if (sid !== 'sess-live-dsh') return undefined;
+      return {
+        eventSource: {
+          getSnapshot: () => ({ revision: evRevision }),
+          subscribe: (fn: () => void) => {
+            evSubs.add(fn);
+            return () => evSubs.delete(fn);
+          },
+        },
+      };
+    },
+  };
+  plugin.apply(ctx);
+
+  sandbox.fetch = async (url: string) => {
+    if (url === 'api/model-orchestrator/global') {
+      return { status: 200, async json() { return { ok: true, value: makeGlobalPayload() }; } };
+    }
+    callCount += 1;
+    return {
+      status: 200,
+      async json() {
+        return { ok: true, value: makeSessionPayload({ sessionId: 'sess-live-dsh' }) };
+      },
+    };
+  };
+
+  let snap: any = { sessionId: 'sess-live-dsh', openState: 'ready', running: true, pendingSubmissions: [] };
+  let traj: any = { eventNodes: [{ seq: 1 }], requests: [{}], runningCalls: [{}] };
+  const props = {
+    sessionId: 'sess-live-dsh',
+    useSession: (sel: (s: any) => any) => sel(snap),
+    useTrajectory: (sel: (tr: any) => any) => sel(traj),
+  };
+
+  const SessionTab = slots.find((s) => s.name === 'conversation.view')!.component;
+  runtime.render(SessionTab, props);
+  await runtime.flush(SessionTab, props);
+  assert.equal(callCount, 1, 'Initial mount fetches session once');
+
+  // DSH SessionSnapshot running flips true -> false (no .seq property)
+  snap = { ...snap, running: false };
+  runtime.rerenderWith(SessionTab, props);
+  await new Promise((r) => setTimeout(r, 160));
+  await runtime.flush(SessionTab, props);
+  assert.equal(callCount, 2, 'SessionSnapshot running change must trigger debounced re-fetch');
+
+  // eventSource revision increments
+  evRevision = 2;
+  for (const fn of evSubs) fn();
+  runtime.rerenderWith(SessionTab, props);
+  await new Promise((r) => setTimeout(r, 160));
+  await runtime.flush(SessionTab, props);
+  assert.equal(callCount, 3, 'eventSource revision increment must trigger debounced re-fetch');
+
+  runtime.unmount();
+  assert.equal(evSubs.size, 0, 'Unmounting SessionTab must unsubscribe from eventSource');
 });

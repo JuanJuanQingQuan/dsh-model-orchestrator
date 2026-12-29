@@ -370,7 +370,7 @@ const CSS_TEXT = [
   '.dmo-btn:hover:not(:disabled) { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 10%, var(--dsw-alias-bg-layer-2)); border-color: var(--dsw-alias-brand-primary); }',
   '.dmo-btn:disabled { opacity: 0.5; cursor: not-allowed; }',
   '.dmo-btn-primary { background: var(--dsw-alias-brand-primary); border-color: var(--dsw-alias-brand-primary); color: var(--dsw-alias-bg-base); }',
-  '.dmo-btn-primary:hover:not(:disabled) { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 85%, var(--dsw-alias-label-primary)); border-color: var(--dsw-alias-brand-primary); }',
+  '.dmo-btn-primary:hover:not(:disabled) { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 86%, var(--dsw-alias-bg-base)); border-color: var(--dsw-alias-brand-primary); }',
   '.dmo-btn-danger { color: var(--dsw-alias-state-error-primary); border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 40%, var(--dsw-alias-border-l1)); }',
   '.dmo-btn-sm { padding: 4px 8px; font-size: 11px; }',
   '.dmo-badge { display: inline-flex; align-items: center; gap: 4px; border-radius: 999px; padding: 2px 9px; font-size: 11px; font-weight: 500; border: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-secondary); white-space: nowrap; }',
@@ -400,10 +400,10 @@ const CSS_TEXT = [
   '.dmo-exec-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }',
   '.dmo-exec-name { font-size: 13px; font-weight: 600; }',
   '.dmo-exec-editor { display: flex; flex-direction: column; gap: 10px; border-top: 1px solid var(--dsw-alias-border-l1); padding-top: 10px; }',
-  '.dmo-switch { position: relative; width: 36px; height: 20px; border-radius: 999px; border: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-2); cursor: pointer; padding: 0; display: inline-flex; align-items: center; }',
+  '.dmo-switch { position: relative; width: 36px; height: 20px; border-radius: 999px; border: 1px solid var(--dsw-alias-border-l2); background: color-mix(in srgb, var(--dsw-alias-state-idle-primary) 28%, var(--dsw-alias-bg-layer-2)); cursor: pointer; padding: 0; display: inline-flex; align-items: center; }',
   '.dmo-switch:disabled { opacity: 0.5; cursor: not-allowed; }',
   '.dmo-switch-on { background: var(--dsw-alias-brand-primary); border-color: var(--dsw-alias-brand-primary); }',
-  '.dmo-switch-knob { display: block; width: 14px; height: 14px; border-radius: 50%; background: var(--dsw-alias-bg-base); transform: translateX(2px); transition: transform 0.15s ease; }',
+  '.dmo-switch-knob { display: block; width: 14px; height: 14px; border-radius: 50%; background: var(--dsw-alias-bg-base); border: 1px solid var(--dsw-alias-border-l2); transform: translateX(2px); transition: transform 0.15s ease; }',
   '.dmo-switch-on .dmo-switch-knob { transform: translateX(18px); }',
   '.dmo-table-wrap { width: 100%; overflow-x: auto; }',
   '.dmo-table { width: 100%; border-collapse: collapse; font-size: 12px; }',
@@ -1817,9 +1817,21 @@ function kpiCard(label: string, value: string, key?: string): any {
       function SessionTab(props: any): any {
         const { t } = useLocale(ctx);
         const sessionId = typeof props?.sessionId === 'string' ? props.sessionId : '';
-        const seq = typeof props?.useSession === 'function'
-          ? props.useSession((s: any) => (s && typeof s.seq === 'number' ? s.seq : -1))
-          : -1;
+        const sessionStamp = typeof props?.useSession === 'function'
+          ? props.useSession((s: any) =>
+              s
+                ? `${s.openState ?? ''}:${Boolean(s.running)}:${s.pendingSubmissions?.length ?? 0}:${s.seq ?? ''}`
+                : '',
+            )
+          : '';
+        const trajStamp = typeof props?.useTrajectory === 'function'
+          ? props.useTrajectory((tr: any) =>
+              tr
+                ? `${tr.eventNodes?.length ?? 0}:${tr.eventNodes?.at?.(-1)?.seq ?? -1}:${tr.requests?.length ?? 0}:${tr.runningCalls?.length ?? 0}`
+                : '',
+            )
+          : '';
+        const [eventRev, setEventRev] = useState<number>(0);
 
         const [sessionData, setSessionData] = useState<any>(null);
         const [globalData, setGlobalData] = useState<any>(null);
@@ -1834,7 +1846,7 @@ function kpiCard(label: string, value: string, key?: string): any {
         const [refreshTick, setRefreshTick] = useState<number>(0);
 
         const lastSessionIdRef = useRef<string | null>(null);
-        const lastSeqRef = useRef<{ sessionId: string; seq: number } | null>(null);
+        const lastWatermarkRef = useRef<{ sessionId: string; watermark: string } | null>(null);
         const abortRef = useRef<any>(null);
 
         function abortCurrent(): void {
@@ -1931,9 +1943,40 @@ function kpiCard(label: string, value: string, key?: string): any {
         }, [sessionId, refreshTick]);
 
         useEffect(() => {
-          const prev = lastSeqRef.current;
-          lastSeqRef.current = { sessionId, seq };
-          if (!sessionId || !prev || prev.sessionId !== sessionId || prev.seq === seq) return;
+          if (!sessionId) return;
+          const sessionsSvc = ctx?.sessions ?? (typeof ctx?.get === 'function' ? ctx.get('sessions') : undefined);
+          const eventSource = sessionsSvc?.binding?.(sessionId)?.eventSource;
+          if (!eventSource || typeof eventSource.subscribe !== 'function') return;
+          let lastRev = eventSource.getSnapshot?.()?.revision;
+          let off: any = null;
+          try {
+            off = eventSource.subscribe(() => {
+              const nextRev = eventSource.getSnapshot?.()?.revision;
+              if (nextRev !== lastRev) {
+                lastRev = nextRev;
+                setEventRev((n: number) => n + 1);
+              }
+            });
+          } catch {
+            off = null;
+          }
+          return () => {
+            if (typeof off === 'function') {
+              try {
+                off();
+              } catch {
+                // ignore unsubscribe errors
+              }
+            }
+          };
+        }, [sessionId]);
+
+        const liveWatermark = `${sessionStamp}|${trajStamp}|${eventRev}`;
+
+        useEffect(() => {
+          const prev = lastWatermarkRef.current;
+          lastWatermarkRef.current = { sessionId, watermark: liveWatermark };
+          if (!sessionId || !prev || prev.sessionId !== sessionId || prev.watermark === liveWatermark) return;
           const timer = setTimeout(() => {
             abortCurrent();
             const AC = g.AbortController;
@@ -1944,7 +1987,7 @@ function kpiCard(label: string, value: string, key?: string): any {
           return () => {
             clearTimeout(timer);
           };
-        }, [seq, sessionId]);
+        }, [liveWatermark, sessionId]);
 
         const rootChildren: any[] = [h('style', { key: 'dmo-style' }, CSS_TEXT)];
         const shell = (inner: any) =>
@@ -2491,29 +2534,28 @@ function kpiCard(label: string, value: string, key?: string): any {
 
         const localeSvc = getLocaleSvc(ctx);
         if (typeof localeSvc?.register === 'function') {
-          let registeredAny = false;
-          const registerOne = (localeId: string, dict: Record<string, string>) => {
-            try {
-              const d = localeSvc.register('dsh-model-orchestrator', localeId, dict);
-              registeredAny = true;
-              if (typeof d === 'function') disposers.push(d);
-            } catch {
-              // fallback to 2-arg map form below if none succeed
-            }
-          };
-          registerOne('en', EN_DICT);
-          registerOne('zh', ZH_DICT);
-          registerOne('zh-CN', ZH_DICT);
-          if (!registeredAny) {
-            try {
-              const d = localeSvc.register('dsh-model-orchestrator', {
-                en: EN_DICT,
-                zh: ZH_DICT,
-                'zh-CN': ZH_DICT,
-              });
-              if (typeof d === 'function') disposers.push(d);
-            } catch {
-              // ignore map-form registration errors
+          let registered = false;
+          try {
+            const d = localeSvc.register('dsh-model-orchestrator', {
+              zh: ZH_DICT,
+              en: EN_DICT,
+            });
+            registered = true;
+            if (typeof d === 'function') disposers.push(d);
+          } catch {
+            registered = false;
+          }
+          if (!registered) {
+            for (const [localeId, dict] of [
+              ['en', EN_DICT],
+              ['zh', ZH_DICT],
+            ] as const) {
+              try {
+                const d = localeSvc.register('dsh-model-orchestrator', localeId, dict);
+                if (typeof d === 'function') disposers.push(d);
+              } catch {
+                // ignore fallback registration errors
+              }
             }
           }
         }
