@@ -34,7 +34,7 @@ export interface CommandControllerSurface {
   ): Promise<ResolvedModelOrchestratorConfig>;
   resetRoles(
     options?: { agent?: AgentLike | null; persist?: boolean },
-  ): Promise<ResolvedModelOrchestratorConfig>;
+  ): Promise<ResolvedModelOrchestratorConfig | null>;
   switchSessionPhase(
     agent: AgentLike,
     targetPhase: 'plan' | 'execute',
@@ -168,33 +168,74 @@ function getLlmService(ctx: ContextLike): ContextLike['llm'] | undefined {
   return ctx.llm ?? (ctx.get?.('llm') as ContextLike['llm'] | undefined);
 }
 
+export interface CatalogModelInfo {
+  id: string;
+  name: string | null;
+  supportedEfforts: string[] | null;
+}
+
+export interface CatalogProviderInfo {
+  id: string;
+  models: CatalogModelInfo[];
+}
+
+export interface ModelsCatalogSnapshot {
+  providers: CatalogProviderInfo[];
+}
+
+export async function listAvailableModelsCatalog(ctx: ContextLike): Promise<ModelsCatalogSnapshot> {
+  const llm = getLlmService(ctx);
+  if (!llm || typeof llm.listProviders !== 'function') {
+    return { providers: [] };
+  }
+  const providers = llm.listProviders();
+  if (!Array.isArray(providers) || providers.length === 0) {
+    return { providers: [] };
+  }
+  const result: CatalogProviderInfo[] = [];
+  for (const p of providers) {
+    const pid = typeof p === 'string' ? p : (p.id ?? p.provider ?? String(p));
+    let rawModels: CatalogModelEntry[] = [];
+    try {
+      rawModels = (await llm.listModels?.(pid)) ?? [];
+    } catch {
+      rawModels = [];
+    }
+    const models: CatalogModelInfo[] = rawModels.map((m) => {
+      if (typeof m === 'string') {
+        return { id: m, name: null, supportedEfforts: null };
+      }
+      const id = m.id ?? m.model ?? String(m);
+      return {
+        id,
+        name: m.name && m.name !== id ? m.name : null,
+        supportedEfforts: extractSupportedEfforts(m),
+      };
+    });
+    result.push({ id: pid, models });
+  }
+  return { providers: result };
+}
+
 async function listAvailableModelsText(ctx: ContextLike): Promise<string> {
   const llm = getLlmService(ctx);
   if (!llm || typeof llm.listProviders !== 'function') {
     return 'LLM service is not mounted; cannot enumerate models.';
   }
-  const providers = llm.listProviders();
-  if (!Array.isArray(providers) || providers.length === 0) {
+  const catalog = await listAvailableModelsCatalog(ctx);
+  if (catalog.providers.length === 0) {
     return 'No registered LLM providers found.';
   }
   const lines = ['[Available Provider/Model Routes]'];
-  for (const p of providers) {
-    const pid = typeof p === 'string' ? p : (p.id ?? p.provider ?? String(p));
-    let models: Array<{ id?: string; model?: string; name?: string } | string> = [];
-    try {
-      models = (await llm.listModels?.(pid)) ?? [];
-    } catch {
-      models = [];
-    }
-    if (!models.length) {
-      lines.push(`- ${pid}: (no catalog models advertised)`);
+  for (const p of catalog.providers) {
+    if (!p.models.length) {
+      lines.push(`- ${p.id}: (no catalog models advertised)`);
       continue;
     }
-    lines.push(`- ${pid}:`);
-    for (const m of models) {
-      const mid = typeof m === 'string' ? m : (m.id ?? m.model ?? String(m));
-      const label = typeof m !== 'string' && m.name && m.name !== mid ? ` (${m.name})` : '';
-      lines.push(`    ${pid}/${mid}${label}`);
+    lines.push(`- ${p.id}:`);
+    for (const m of p.models) {
+      const label = m.name ? ` (${m.name})` : '';
+      lines.push(`    ${p.id}/${m.id}${label}`);
     }
   }
   return lines.join('\n');
@@ -405,6 +446,12 @@ export async function handleSlashCommand(
 
     if (sub === 'reset') {
       await controller.resetRoles({ agent });
+      if (!controller.config) {
+        return {
+          kind: 'success',
+          text: 'Reset roles to standby mode (unconfigured).',
+        };
+      }
       return {
         kind: 'success',
         text: `Reset roles to initial config.\n${formatStatusReport(controller, agent?.session?.id)}`,

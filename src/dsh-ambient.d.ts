@@ -42,9 +42,29 @@ declare module '@deepseek-ai/cordis' {
       }) => void;
     };
     agents?: {
-      get?: (sessionId: string) => { session: { id: string; events?: unknown[] }; model: { select: (sel: unknown) => void } } | undefined;
+      get?: (sessionId: string) => { session: { id: string; events?: unknown[]; snapshotEvents?: () => unknown[] }; model: { select: (sel: unknown) => void } } | undefined;
+      list?: () => Array<{ session: { id: string; events?: unknown[]; snapshotEvents?: () => unknown[] }; model: { select: (sel: unknown) => void } }>;
     };
-    inject?: (deps: string[], callback: (subCtx: { commands: { register: (cmd: unknown) => void } }) => void) => void;
+    sessions?: {
+      get?: (sessionId: string) => { id: string; events?: unknown[]; snapshotEvents?: () => unknown[] } | undefined;
+    };
+    sessionQuery?: {
+      observeSession?: (
+        sessionId: string,
+        options?: { projectionMode?: 'all' | 'none' },
+      ) => Promise<{ events?: readonly unknown[]; [Symbol.dispose]?: () => void }>;
+    };
+    connection?: {
+      fetch?: {
+        register?: (route: {
+          path: string;
+          methods: readonly string[];
+          requestBody: 'buffered' | 'streaming';
+          fetch: (request: Request) => Promise<Response>;
+        }) => () => void;
+      };
+    };
+    inject?: (deps: string[], callback: (subCtx: any) => unknown) => void;
     on: (event: string, listener: (...args: any[]) => unknown) => void;
   }
 

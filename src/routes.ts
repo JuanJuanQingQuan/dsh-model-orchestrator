@@ -1,0 +1,249 @@
+import type { ContextLike } from '@deepseek-ai/cordis';
+import type { ModelRoleConfig, ResolvedModelOrchestratorConfig, RoleOverridePatch } from './config.js';
+import type { ModelOrchestratorState } from './state.js';
+import {
+  listAvailableModelsCatalog,
+  validateRoleAgainstCatalog,
+  type AgentLike,
+} from './commands.js';
+import { foldSessionOrchestration, readGlobalTraceSummary } from './history.js';
+
+export interface RouteControllerSurface {
+  readonly ctx: ContextLike;
+  readonly config: ResolvedModelOrchestratorConfig | null;
+  readonly isConfigured: boolean;
+  readonly overridesFilePath: string | null;
+  hasActiveOverrides(): boolean;
+  getState(sessionId: string): ModelOrchestratorState;
+  updateRoles(
+    patch: RoleOverridePatch,
+    options?: { agent?: AgentLike | null; persist?: boolean },
+  ): Promise<ResolvedModelOrchestratorConfig>;
+  resetRoles(
+    options?: { agent?: AgentLike | null; persist?: boolean },
+  ): Promise<ResolvedModelOrchestratorConfig | null>;
+  switchSessionPhase(
+    agent: AgentLike,
+    targetPhase: 'plan' | 'execute',
+    executorArg?: string,
+  ): Readonly<ModelRoleConfig>;
+}
+
+function jsonOk(value: unknown, status = 200): Response {
+  return Response.json({ ok: true, value }, { status, headers: { 'cache-control': 'no-store' } });
+}
+
+function jsonErr(code: string, message: string, status = 400): Response {
+  return Response.json({ ok: false, error: { code, message } }, { status, headers: { 'cache-control': 'no-store' } });
+}
+
+async function readJsonBody(request: Request): Promise<Record<string, unknown> | null> {
+  try {
+    const body: unknown = await request.json();
+    return body && typeof body === 'object' && !Array.isArray(body)
+      ? (body as Record<string, unknown>)
+      : {};
+  } catch {
+    return null;
+  }
+}
+
+function readSessionEvents(session: { events?: unknown[]; snapshotEvents?: () => unknown[] } | null | undefined): unknown[] {
+  if (!session) return [];
+  if (typeof session.snapshotEvents === 'function') {
+    const snap = session.snapshotEvents();
+    return Array.isArray(snap) ? snap : [];
+  }
+  return Array.isArray(session.events) ? session.events : [];
+}
+
+async function validatePatchRoles(ctx: ContextLike, patch: RoleOverridePatch): Promise<void> {
+  if (patch.planner) {
+    await validateRoleAgainstCatalog(ctx, patch.planner);
+  }
+  if (patch.reviewer) {
+    await validateRoleAgainstCatalog(ctx, patch.reviewer);
+  }
+  if (patch.executors) {
+    for (const role of Object.values(patch.executors)) {
+      if (role !== null && role !== undefined) {
+        await validateRoleAgainstCatalog(ctx, role);
+      }
+    }
+  }
+}
+
+export function registerOrchestratorRoutes(controller: RouteControllerSurface): void {
+  const ctx = controller.ctx;
+  if (typeof ctx.inject !== 'function') return;
+
+  ctx.inject(['connection'], (connCtx: ContextLike) => {
+    const register = connCtx.connection?.fetch?.register;
+    if (typeof register !== 'function') return;
+    const reg = register.bind(connCtx.connection!.fetch);
+
+    const disposers: Array<() => void> = [];
+
+    disposers.push(
+      reg({
+        path: '/api/model-orchestrator/global',
+        methods: ['POST'],
+        requestBody: 'buffered',
+        fetch: async () => {
+          try {
+            const catalog = await listAvailableModelsCatalog(ctx);
+            const cfg = controller.config;
+            const traceSummary = readGlobalTraceSummary(cfg?.tracePath ?? null);
+            return jsonOk({
+              configured: controller.isConfigured,
+              config: cfg,
+              hasOverrides: controller.hasActiveOverrides(),
+              overridesFilePath: controller.overridesFilePath,
+              catalog,
+              traceSummary,
+            });
+          } catch (err) {
+            return jsonErr('internal_error', err instanceof Error ? err.message : String(err), 500);
+          }
+        },
+      }),
+    );
+
+    disposers.push(
+      reg({
+        path: '/api/model-orchestrator/session',
+        methods: ['POST'],
+        requestBody: 'buffered',
+        fetch: async (request: Request) => {
+          const body = await readJsonBody(request);
+          if (!body) return jsonErr('bad_request', 'Request body must be valid JSON', 400);
+          const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
+          if (!sessionId) return jsonErr('bad_request', 'Missing sessionId', 400);
+
+          if (!controller.isConfigured || !controller.config) {
+            return jsonOk({
+              configured: false,
+              sessionId,
+              isLive: Boolean(ctx.agents?.get?.(sessionId)),
+              currentState: null,
+              totalSteps: 0,
+              totalDurationMs: 0,
+              totalUncachedInputTokens: 0,
+              totalCacheReadTokens: 0,
+              totalOutputTokens: 0,
+              overallCacheHitRatio: null,
+              phaseTotals: null,
+              handoffs: [],
+              steps: [],
+            });
+          }
+
+          try {
+            const liveAgent = ctx.agents?.get?.(sessionId);
+            const liveSession = liveAgent?.session ?? ctx.sessions?.get?.(sessionId) ?? null;
+            let events: readonly unknown[] | null = null;
+            let isLive = false;
+
+            if (liveSession) {
+              isLive = Boolean(liveAgent);
+              events = readSessionEvents(liveSession);
+            } else if (typeof ctx.sessionQuery?.observeSession === 'function') {
+              const obs = await ctx.sessionQuery.observeSession(sessionId, { projectionMode: 'none' });
+              try {
+                events = Array.isArray(obs?.events) ? obs.events : [];
+              } finally {
+                if (obs && typeof obs[Symbol.dispose] === 'function') {
+                  obs[Symbol.dispose]!();
+                }
+              }
+            }
+
+            if (events === null) {
+              return jsonErr('session_not_found', `Session "${sessionId}" not found`, 404);
+            }
+
+            const liveState = isLive ? controller.getState(sessionId) : null;
+            const folded = foldSessionOrchestration(events, controller.config, liveState);
+            return jsonOk({
+              configured: true,
+              sessionId,
+              isLive,
+              ...folded,
+            });
+          } catch (err) {
+            return jsonErr('internal_error', err instanceof Error ? err.message : String(err), 500);
+          }
+        },
+      }),
+    );
+
+    disposers.push(
+      reg({
+        path: '/api/model-orchestrator/action',
+        methods: ['POST'],
+        requestBody: 'buffered',
+        fetch: async (request: Request) => {
+          const body = await readJsonBody(request);
+          if (!body) return jsonErr('bad_request', 'Request body must be valid JSON', 400);
+          const type = typeof body.type === 'string' ? body.type : '';
+          const sessionId = typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : null;
+          const agent = sessionId ? (ctx.agents?.get?.(sessionId) ?? null) : null;
+
+          try {
+            if (type === 'update_roles') {
+              const patch = (body.patch ?? null) as RoleOverridePatch | null;
+              if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+                return jsonErr('bad_request', 'patch must be a plain object', 400);
+              }
+              await validatePatchRoles(ctx, patch);
+              const nextConfig = await controller.updateRoles(patch, { agent });
+              return jsonOk({
+                configured: controller.isConfigured,
+                config: nextConfig,
+                hasOverrides: controller.hasActiveOverrides(),
+              });
+            }
+
+            if (type === 'reset_roles') {
+              const nextConfig = await controller.resetRoles({ agent });
+              return jsonOk({
+                configured: controller.isConfigured,
+                config: nextConfig,
+                hasOverrides: controller.hasActiveOverrides(),
+              });
+            }
+
+            if (type === 'switch_phase') {
+              if (!controller.isConfigured) {
+                return jsonErr('not_configured', 'Model Orchestrator is not configured yet', 400);
+              }
+              if (!sessionId || !agent) {
+                return jsonErr('session_offline', 'Active live session agent is required to switch phase', 409);
+              }
+              const targetPhase = body.targetPhase === 'lead' ? 'plan' : body.targetPhase;
+              if (targetPhase !== 'plan' && targetPhase !== 'execute') {
+                return jsonErr('bad_request', 'targetPhase must be "plan" or "execute"', 400);
+              }
+              const executorArg = typeof body.executor === 'string' && body.executor.trim() ? body.executor.trim() : undefined;
+              const role = controller.switchSessionPhase(agent, targetPhase, executorArg);
+              return jsonOk({
+                sessionId,
+                phase: targetPhase,
+                activeExecutor: targetPhase === 'execute' ? (executorArg ?? controller.config?.defaultExecutor ?? null) : null,
+                role,
+              });
+            }
+
+            return jsonErr('bad_request', `Unknown action type "${type}"`, 400);
+          } catch (err) {
+            return jsonErr('action_failed', err instanceof Error ? err.message : String(err), 400);
+          }
+        },
+      }),
+    );
+
+    return () => {
+      for (const dispose of disposers) dispose();
+    };
+  });
+}

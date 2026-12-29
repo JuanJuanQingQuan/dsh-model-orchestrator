@@ -18,8 +18,10 @@ import {
   saveOverridesFile,
   validateRoleAgainstCatalog,
   type AgentLike,
+  type CommandControllerSurface,
   type SessionMetricsSnapshot,
 } from './commands.js';
+import { registerOrchestratorRoutes } from './routes.js';
 import {
   PLAN_EXECUTE_EVENT,
   consumePendingNotice,
@@ -55,15 +57,31 @@ export {
   parseRoleSpec,
   formatStatusReport,
   handleSlashCommand,
+  listAvailableModelsCatalog,
   loadOverridesFile,
   saveOverridesFile,
   removeOverridesFile,
   validateRoleAgainstCatalog,
   type AgentLike,
+  type CatalogModelInfo,
+  type CatalogProviderInfo,
   type CommandControllerSurface,
+  type ModelsCatalogSnapshot,
   type SessionMetricsSnapshot,
   type SlashCommandResult,
 } from './commands.js';
+export {
+  foldSessionOrchestration,
+  readGlobalTraceSummary,
+  type PhaseTotals,
+  type HandoffRecord,
+  type StepRecord,
+  type SessionOrchestrationSnapshot,
+  type TraceModelAggregate,
+  type TraceRecentEvent,
+  type GlobalTraceSummary,
+} from './history.js';
+export { registerOrchestratorRoutes, type RouteControllerSurface } from './routes.js';
 export {
   PLAN_EXECUTE_EVENT,
   createInitialState,
@@ -182,6 +200,51 @@ export function renderPolicyText(config: ResolvedModelOrchestratorConfig): strin
   return lines.join(' ');
 }
 
+function isEmptyRawConfig(raw: unknown): boolean {
+  return (
+    raw === undefined ||
+    raw === null ||
+    (typeof raw === 'object' && !Array.isArray(raw) && Object.keys(raw).length === 0)
+  );
+}
+
+function canBuildConfigFromOverrides(overrides: RoleOverridePatch | null | undefined): boolean {
+  if (!overrides || typeof overrides !== 'object') return false;
+  if (!overrides.planner) return false;
+  const raw = overrides as Record<string, unknown>;
+  if (raw.executor && typeof raw.executor === 'object') return true;
+  if (overrides.executors && typeof overrides.executors === 'object') {
+    return Object.values(overrides.executors).some((v) => v !== null && v !== undefined);
+  }
+  return false;
+}
+
+function buildRawFromOverrides(overrides: RoleOverridePatch): Record<string, unknown> {
+  const nextExecutors: Record<string, ModelRoleConfig> = {};
+  if (overrides.executors) {
+    for (const [k, v] of Object.entries(overrides.executors)) {
+      if (v !== null && v !== undefined) nextExecutors[k] = v;
+    }
+  }
+  const raw: Record<string, unknown> = {
+    planner: overrides.planner,
+  };
+  const ovrAny = overrides as Record<string, unknown>;
+  if (Object.keys(nextExecutors).length > 0) {
+    raw.executors = nextExecutors;
+  } else if (ovrAny.executor) {
+    raw.executor = ovrAny.executor;
+  }
+  if (overrides.defaultExecutor !== undefined) raw.defaultExecutor = overrides.defaultExecutor;
+  if (overrides.reviewer !== undefined) raw.reviewer = overrides.reviewer;
+  if (overrides.reviewCadence !== undefined) raw.reviewCadence = overrides.reviewCadence;
+  if (overrides.maxReviewSteps !== undefined) raw.maxReviewSteps = overrides.maxReviewSteps;
+  if (overrides.failureHandbackThreshold !== undefined) {
+    raw.failureHandbackThreshold = overrides.failureHandbackThreshold;
+  }
+  return raw;
+}
+
 /**
  * Cordis host service wiring the pure Model Orchestrator state machine into DSH 0.3.x:
  * - `ctx.tools.register` for static handoff tools (`delegate_execution`, `return_to_lead`, optional `request_review`);
@@ -194,10 +257,14 @@ export class ModelOrchestratorController extends Service {
   static inject = ['tools', 'systemPrompt', 'agents'];
 
   declare public ctx: ContextLike;
-  public readonly baseConfig: ResolvedModelOrchestratorConfig;
+  public readonly baseConfig: ResolvedModelOrchestratorConfig | null;
   public readonly overridesFilePath: string | null;
   public overrides: RoleOverridePatch;
-  public config: ResolvedModelOrchestratorConfig;
+  public config: ResolvedModelOrchestratorConfig | null;
+  public isConfigured: boolean;
+  private initialized = false;
+  private runtimeFrameworkRegistered = false;
+  private coreToolDisposers: Array<() => void> = [];
   private writeToolSet: Set<string>;
   private readonly states: Map<string, ModelOrchestratorState>;
   private readonly stepStartTimes: Map<string, number>;
@@ -205,15 +272,38 @@ export class ModelOrchestratorController extends Service {
   private readonly sessionMetrics: Map<string, SessionMetricsSnapshot>;
   private reviewToolDispose: (() => void) | null;
 
-  constructor(ctx: ContextLike, rawConfig: ModelOrchestratorConfig) {
+  constructor(ctx: ContextLike, rawConfig?: Partial<ModelOrchestratorConfig> | null) {
     super(ctx, 'modelOrchestrator');
-    this.baseConfig = resolveConfig(rawConfig);
-    this.overridesFilePath = this.baseConfig.overridesPath === undefined
-      ? (typeof ctx.dshHomePath === 'function' ? ctx.dshHomePath('orchestrator-overrides.json') : null)
-      : this.baseConfig.overridesPath;
-    this.overrides = loadOverridesFile(this.overridesFilePath, ctx.logger) ?? {};
-    this.config = applyConfigOverrides(this.baseConfig, this.overrides);
-    this.writeToolSet = new Set(this.config.writeTools);
+    if (isEmptyRawConfig(rawConfig)) {
+      this.baseConfig = null;
+      this.overridesFilePath = typeof ctx.dshHomePath === 'function'
+        ? ctx.dshHomePath('orchestrator-overrides.json')
+        : null;
+      this.overrides = loadOverridesFile(this.overridesFilePath, ctx.logger) ?? {};
+      if (canBuildConfigFromOverrides(this.overrides) && this.overrides.planner) {
+        try {
+          this.config = resolveConfig(buildRawFromOverrides(this.overrides));
+          this.isConfigured = true;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          ctx.logger?.warn?.('dsh-model-orchestrator: invalid overrides file at %s: %s', this.overridesFilePath, msg);
+          this.config = null;
+          this.isConfigured = false;
+        }
+      } else {
+        this.config = null;
+        this.isConfigured = false;
+      }
+    } else {
+      this.baseConfig = resolveConfig(rawConfig);
+      this.overridesFilePath = this.baseConfig.overridesPath === undefined
+        ? (typeof ctx.dshHomePath === 'function' ? ctx.dshHomePath('orchestrator-overrides.json') : null)
+        : this.baseConfig.overridesPath;
+      this.overrides = loadOverridesFile(this.overridesFilePath, ctx.logger) ?? {};
+      this.config = applyConfigOverrides(this.baseConfig, this.overrides);
+      this.isConfigured = true;
+    }
+    this.writeToolSet = new Set(this.config?.writeTools ?? []);
     this.states = new Map();
     this.stepStartTimes = new Map();
     this.lastModelRoutes = new Map();
@@ -226,13 +316,58 @@ export class ModelOrchestratorController extends Service {
   }
 
   getConfig(): ResolvedModelOrchestratorConfig {
+    if (!this.config) {
+      throw new Error('Model Orchestrator is not configured');
+    }
     return this.config;
+  }
+
+  private requireConfig(): ResolvedModelOrchestratorConfig {
+    if (!this.config) {
+      throw new Error('Model Orchestrator is not configured');
+    }
+    return this.config;
+  }
+
+  hasActiveOverrides(): boolean {
+    return Object.keys(this.overrides).length > 0;
+  }
+
+  registerRoutes(): void {
+    registerOrchestratorRoutes(this);
+  }
+
+  private activateRuntimeFeaturesIfNeeded(): void {
+    if (!this.initialized || !this.isConfigured || !this.config) return;
+    if (!this.runtimeFrameworkRegistered) {
+      this.runtimeFrameworkRegistered = true;
+      const ctx = this.ctx;
+      if (this.config.injectGuidance) {
+        const order = typeof ctx.systemPrompt.getSectionOrder === 'function'
+          ? ctx.systemPrompt.getSectionOrder('PLAN_POLICY') + 2
+          : 202;
+        ctx.systemPrompt.section({
+          name: 'model-orchestrator:policy',
+          retirement: 'Model Orchestrator orchestration is no longer active.',
+          order,
+          text: (context) => {
+            if (!context?.agent || !this.isConfigured || !this.config) return '';
+            return renderPolicyText(this.config);
+          },
+        });
+      }
+      this.registerGate();
+      this.registerSlashCommand();
+    }
+    if (this.coreToolDisposers.length === 0) {
+      this.registerTools();
+    }
   }
 
   getState(sessionId: string): ModelOrchestratorState {
     let state = this.states.get(sessionId);
     if (!state) {
-      state = createInitialState(this.config);
+      state = createInitialState(this.requireConfig());
       this.states.set(sessionId, state);
     }
     return state;
@@ -248,22 +383,31 @@ export class ModelOrchestratorController extends Service {
   }
 
   roleForState(state: ModelOrchestratorState): Readonly<ModelRoleConfig> {
+    const cfg = this.requireConfig();
     if (state.phase === 'execute') {
-      const name = state.activeExecutor ?? this.config.defaultExecutor;
-      return this.config.executors[name] ?? this.config.executor;
+      const name = state.activeExecutor ?? cfg.defaultExecutor;
+      return cfg.executors[name] ?? cfg.executor;
     }
-    if (state.phase === 'review' && this.config.reviewer) {
-      return this.config.reviewer;
+    if (state.phase === 'review' && cfg.reviewer) {
+      return cfg.reviewer;
     }
-    return this.config.planner;
+    return cfg.planner;
   }
 
   syncReviewToolRegistration(): void {
+    if (!this.isConfigured || !this.config) {
+      if (this.reviewToolDispose) {
+        this.reviewToolDispose();
+        this.reviewToolDispose = null;
+      }
+      return;
+    }
+    const regCfg = this.config;
     if (this.config.reviewer && !this.reviewToolDispose) {
       const self = this;
       this.reviewToolDispose = this.ctx.tools.register(
         defineTool<{ scope: string; summary?: string }, { phase: string; target: string; maxReviewSteps: number; switchCount: number }>({
-          name: this.config.reviewToolName,
+          name: regCfg.reviewToolName,
           host: 'independent',
           description:
             'Switch this shared-trajectory session to the read-only REVIEWER model starting next step for targeted contract, compatibility, logic, concurrency, or security review. Hand off early with exact scope and suspected risks — do not pre-compute the full review before delegating.',
@@ -294,35 +438,36 @@ export class ModelOrchestratorController extends Service {
                 type: 'text',
                 text: [
                   `[review mode] The next step runs on the read-only reviewer model (${value.target}, maxReviewSteps=${value.maxReviewSteps}).`,
-                  `Editing tools are refused. Report only evidence-backed P0-P2 defects with exact file:line, then call \`${self.config.enterToolName}\`.`,
+                  `Editing tools are refused. Report only evidence-backed P0-P2 defects with exact file:line, then call \`${self.config?.enterToolName ?? regCfg.enterToolName}\`.`,
                   `<review_scope>\n${args.scope}\n</review_scope>`,
                 ].join('\n'),
               },
             ],
           },
           execute: async (args, exec) => {
+            const curCfg = self.requireConfig();
             const agent = exec.agent;
             if (!agent) {
-              throw new ToolContextUnavailableError(`${self.config.reviewToolName} requires a calling agent`);
+              throw new ToolContextUnavailableError(`${curCfg.reviewToolName} requires a calling agent`);
             }
             const current = self.getState(agent.session.id);
             const result = requestReview(
               current,
               { scope: args?.scope, summary: args?.summary },
-              self.config,
+              curCfg,
             );
             if (!result.ok) {
               throw new ToolArgsError([result.error]);
             }
             self.setState(agent.session, result.state);
             agent.model.select(roleToSelection(result.targetRole));
-            self.writeTrace(agent.session.id, self.config.reviewToolName, result.state, {
+            self.writeTrace(agent.session.id, curCfg.reviewToolName, result.state, {
               target: formatRole(result.targetRole),
             });
             return {
               phase: result.state.phase,
               target: formatRole(result.targetRole),
-              maxReviewSteps: self.config.maxReviewSteps,
+              maxReviewSteps: curCfg.maxReviewSteps,
               switchCount: result.state.switchCount,
             };
           },
@@ -332,6 +477,26 @@ export class ModelOrchestratorController extends Service {
       this.reviewToolDispose();
       this.reviewToolDispose = null;
     }
+  }
+
+  private collectAgentsToSync(agent: AgentLike | null | undefined): AgentLike[] {
+    const byId = new Map<string, AgentLike>();
+    if (agent?.session?.id) {
+      byId.set(agent.session.id, agent);
+    }
+    try {
+      const live = this.ctx.agents?.list?.();
+      if (Array.isArray(live)) {
+        for (const ag of live) {
+          if (ag?.session?.id && !byId.has(ag.session.id)) {
+            byId.set(ag.session.id, ag);
+          }
+        }
+      }
+    } catch {
+      // ignore list errors
+    }
+    return [...byId.values()];
   }
 
   /**
@@ -350,18 +515,25 @@ export class ModelOrchestratorController extends Service {
         ? { executors: { ...(this.overrides.executors ?? {}), ...patch.executors } }
         : {}),
     };
-    const nextConfig = applyConfigOverrides(this.baseConfig, mergedOverrides);
+    const nextConfig = this.baseConfig
+      ? applyConfigOverrides(this.baseConfig, mergedOverrides)
+      : resolveConfig(buildRawFromOverrides(mergedOverrides));
     this.overrides = mergedOverrides;
     this.config = nextConfig;
-    this.writeToolSet = new Set(this.config.writeTools);
+    this.isConfigured = true;
+    this.writeToolSet = new Set(nextConfig.writeTools);
+    this.activateRuntimeFeaturesIfNeeded();
     this.syncReviewToolRegistration();
 
     if (persist && this.overridesFilePath) {
       saveOverridesFile(this.overridesFilePath, this.overrides);
     }
 
-    if (agent?.session?.id) {
-      let st = this.getState(agent.session.id);
+    const targets = this.collectAgentsToSync(agent);
+    for (const target of targets) {
+      if (!target?.session?.id) continue;
+      const sid = target.session.id;
+      let st = this.getState(sid);
       if (patch.reviewCadence !== undefined) {
         st = { ...st, reviewCadence: nextConfig.reviewCadence };
       }
@@ -369,47 +541,72 @@ export class ModelOrchestratorController extends Service {
       if (st.phase === 'review' && !nextConfig.reviewer) {
         st = { ...st, phase: 'plan', reviewInvocations: 0, reviewDue: false, reviewDueReason: null };
       }
-      this.setState(agent.session, st, false);
-      agent.model.select(roleToSelection(this.roleForState(st)));
-      this.writeTrace(agent.session.id, 'roles_updated', st, {
+      if (st.activeExecutor && !Object.hasOwn(nextConfig.executors, st.activeExecutor)) {
+        st = {
+          ...st,
+          activeExecutor: st.phase === 'execute' ? nextConfig.defaultExecutor : null,
+        };
+      }
+      this.setState(target.session, st, false);
+      target.model.select(roleToSelection(this.roleForState(st)));
+      this.writeTrace(sid, 'roles_updated', st, {
         target: formatRole(this.roleForState(st)),
       });
     }
-    return this.config;
+    return nextConfig;
   }
 
   /**
-   * Clear all runtime overrides and restore initial YAML config.
+   * Clear all runtime overrides and restore initial YAML config (or standby mode if no baseConfig).
    */
   async resetRoles(
     { agent = null, persist = true }: { agent?: AgentLike | null; persist?: boolean } = {},
-  ): Promise<ResolvedModelOrchestratorConfig> {
+  ): Promise<ResolvedModelOrchestratorConfig | null> {
     this.overrides = {};
-    this.config = this.baseConfig;
-    this.writeToolSet = new Set(this.config.writeTools);
-    this.syncReviewToolRegistration();
     if (persist && this.overridesFilePath) {
       removeOverridesFile(this.overridesFilePath);
     }
-    if (agent?.session?.id) {
-      const st = this.getState(agent.session.id);
-      let safeState: ModelOrchestratorState = st.phase === 'review' && !this.config.reviewer
+    if (!this.baseConfig) {
+      this.config = null;
+      this.isConfigured = false;
+      this.writeToolSet = new Set();
+      this.syncReviewToolRegistration();
+      for (const dispose of this.coreToolDisposers.splice(0)) {
+        try {
+          dispose();
+        } catch {
+          // ignore cleanup errors
+        }
+      }
+      return null;
+    }
+    const nextConfig = this.baseConfig;
+    this.config = nextConfig;
+    this.isConfigured = true;
+    this.writeToolSet = new Set(nextConfig.writeTools);
+    this.syncReviewToolRegistration();
+    const targets = this.collectAgentsToSync(agent);
+    for (const target of targets) {
+      if (!target?.session?.id) continue;
+      const sid = target.session.id;
+      const st = this.getState(sid);
+      let safeState: ModelOrchestratorState = st.phase === 'review' && !nextConfig.reviewer
         ? { ...st, phase: 'plan', reviewInvocations: 0, reviewDue: false, reviewDueReason: null }
-        : { ...st, reviewCadence: this.config.reviewCadence };
+        : { ...st, reviewCadence: nextConfig.reviewCadence };
       // Clear runtime-only executor names that disappeared after resetting to base YAML config.
       if (
         safeState.activeExecutor &&
-        !Object.hasOwn(this.config.executors, safeState.activeExecutor)
+        !Object.hasOwn(nextConfig.executors, safeState.activeExecutor)
       ) {
         safeState = {
           ...safeState,
-          activeExecutor: safeState.phase === 'execute' ? this.config.defaultExecutor : null,
+          activeExecutor: safeState.phase === 'execute' ? nextConfig.defaultExecutor : null,
         };
       }
-      this.setState(agent.session, safeState, false);
-      agent.model.select(roleToSelection(this.roleForState(safeState)));
+      this.setState(target.session, safeState, false);
+      target.model.select(roleToSelection(this.roleForState(safeState)));
     }
-    return this.config;
+    return nextConfig;
   }
 
   /**
@@ -420,6 +617,7 @@ export class ModelOrchestratorController extends Service {
     targetPhase: 'plan' | 'execute',
     executorArg?: string,
   ): Readonly<ModelRoleConfig> {
+    const cfg = this.requireConfig();
     const current = this.getState(agent.session.id);
     if (targetPhase === 'plan') {
       const next: ModelOrchestratorState = {
@@ -435,22 +633,22 @@ export class ModelOrchestratorController extends Service {
         lastReason: 'manual_command',
       };
       this.setState(agent.session, next);
-      agent.model.select(roleToSelection(this.config.planner));
+      agent.model.select(roleToSelection(cfg.planner));
       this.writeTrace(agent.session.id, 'manual_phase_switch', next, {
-        target: formatRole(this.config.planner),
+        target: formatRole(cfg.planner),
       });
-      return this.config.planner;
+      return cfg.planner;
     }
 
-    const execName = resolveExecutorName(executorArg, this.config);
-    const role = this.config.executors[execName]!;
+    const execName = resolveExecutorName(executorArg, cfg);
+    const role = cfg.executors[execName]!;
     const next: ModelOrchestratorState = {
       ...current,
       phase: 'execute',
       activeExecutor: execName,
       execInvocations: 0,
       reviewInvocations: 0,
-      reviewCadence: this.config.reviewCadence,
+      reviewCadence: cfg.reviewCadence,
       reviewDue: false,
       reviewDueReason: null,
       consecutiveFailures: 0,
@@ -467,19 +665,21 @@ export class ModelOrchestratorController extends Service {
   }
 
   initAgent(agent: AgentLike): void {
+    if (!this.isConfigured || !this.config) return;
+    const cfg = this.config;
     const session = agent.session;
     const events = Array.isArray(session.events) ? session.events : null;
-    const hasHistory = hasSessionHistory(events, this.config);
+    const hasHistory = hasSessionHistory(events, cfg);
     const replayed = hasHistory
-      ? replayStateFromEvents(events, this.config)
-      : createInitialState(this.config);
+      ? replayStateFromEvents(events, cfg)
+      : createInitialState(cfg);
     this.states.set(session.id, replayed);
 
     const activeRole = this.roleForState(replayed);
     if (hasHistory) {
       agent.model.select(roleToSelection(activeRole));
-    } else if (this.config.initSessionWithPlanner) {
-      agent.model.select(roleToSelection(this.config.planner));
+    } else if (cfg.initSessionWithPlanner) {
+      agent.model.select(roleToSelection(cfg.planner));
     }
     this.writeTrace(session.id, 'session_init', replayed, {
       replayed: hasHistory,
@@ -489,14 +689,16 @@ export class ModelOrchestratorController extends Service {
   }
 
   private async validateConfiguredRolesAtStartup(): Promise<void> {
+    if (!this.isConfigured || !this.config) return;
+    const cfg = this.config;
     const checks: Array<[string, Readonly<ModelRoleConfig>]> = [
-      ['planner', this.config.planner],
-      ...Object.entries(this.config.executors).map(
+      ['planner', cfg.planner],
+      ...Object.entries(cfg.executors).map(
         ([name, role]): [string, Readonly<ModelRoleConfig>] => [`executors.${name}`, role],
       ),
     ];
-    if (this.config.reviewer) {
-      checks.push(['reviewer', this.config.reviewer]);
+    if (cfg.reviewer) {
+      checks.push(['reviewer', cfg.reviewer]);
     }
     for (const [label, role] of checks) {
       try {
@@ -519,7 +721,7 @@ export class ModelOrchestratorController extends Service {
     state: ModelOrchestratorState,
     extra: Record<string, unknown> = {},
   ): void {
-    if (!this.config.tracePath) return;
+    if (!this.config?.tracePath) return;
     appendTrace(this.config.tracePath, {
       sessionId,
       event: eventName,
@@ -540,10 +742,12 @@ export class ModelOrchestratorController extends Service {
   registerGate(): void {
     const self = this;
     const guard = (execution: { name: string; agent?: { session?: { id?: string } } }) => {
+      if (!self.isConfigured || !self.config) return undefined;
+      const cfg = self.config;
       const sessionId = execution?.agent?.session?.id;
       if (!sessionId) return undefined;
       const state = self.getState(sessionId);
-      const denial = evaluateToolGate(state, execution.name, self.config, self.writeToolSet);
+      const denial = evaluateToolGate(state, execution.name, cfg, self.writeToolSet);
       if (denial) {
         self.writeTrace(sessionId, 'plan_mode_gate_denied', state, {
           toolName: execution.name,
@@ -567,6 +771,7 @@ export class ModelOrchestratorController extends Service {
   }
 
   registerTools(): void {
+    const regCfg = this.requireConfig();
     const self = this;
     // Keep parameter schema static (`type: 'string'` without a fixed enum) so runtime `/orch executor`
     // additions never invalidate prompt-cache tool schemas.
@@ -584,16 +789,16 @@ export class ModelOrchestratorController extends Service {
       },
       review_cadence: {
         type: 'integer',
-        description: `Optional positive step cadence before forced review checkpoint (1..${this.config.maxAllowedReviewCadence}, default ${this.config.reviewCadence}). Omit unless adjusting budget for task size.`,
+        description: `Optional positive step cadence before forced review checkpoint (1..${regCfg.maxAllowedReviewCadence}, default ${regCfg.reviewCadence}). Omit unless adjusting budget for task size.`,
       },
     };
 
-    this.ctx.tools.register(
+    const exitDispose = this.ctx.tools.register(
       defineTool<
         { brief: string; executor?: string; review_cadence?: number },
         { phase: string; executor: string; target: string; reviewCadence: number; switchCount: number }
       >({
-        name: this.config.exitToolName,
+        name: regCfg.exitToolName,
         host: 'independent',
         description:
           'Hand off routine execution steps that no longer require frontier reasoning (e.g., applying edits, running builds/tests, broad reads, log checks) to an EXECUTOR model starting next step. Include core code snippets/pseudocode, contracts, verification commands, and stop conditions directly in `brief`. Hand off once direction is clear — do not pre-solve routine execution before delegating. Refused if already in execute phase.',
@@ -619,7 +824,7 @@ export class ModelOrchestratorController extends Service {
                 type: 'text',
                 text: [
                   `Switched to EXECUTE on "${value.executor}" (${value.target}, ${cadenceText}).`,
-                  `Carry out the delegated brief below in order, verify as specified, and call \`${self.config.enterToolName}\` if a verification fails twice, assumptions break, work goes outside scope, or \`[plan review due]\` is requested.`,
+                  `Carry out the delegated brief below in order, verify as specified, and call \`${self.config?.enterToolName ?? regCfg.enterToolName}\` if a verification fails twice, assumptions break, work goes outside scope, or \`[plan review due]\` is requested.`,
                   `<brief>\n${args.brief}\n</brief>`,
                 ].join('\n'),
               },
@@ -627,9 +832,10 @@ export class ModelOrchestratorController extends Service {
           },
         },
         execute: async (args, exec) => {
+          const curCfg = self.requireConfig();
           const agent = exec.agent;
           if (!agent) {
-            throw new ToolContextUnavailableError(`${self.config.exitToolName} requires a calling agent`);
+            throw new ToolContextUnavailableError(`${curCfg.exitToolName} requires a calling agent`);
           }
           const current = self.getState(agent.session.id);
           let result;
@@ -641,7 +847,7 @@ export class ModelOrchestratorController extends Service {
                 executor: args?.executor,
                 reviewCadence: args?.review_cadence,
               },
-              self.config,
+              curCfg,
             );
           } catch (err) {
             throw new ToolArgsError([err instanceof Error ? err.message : String(err)]);
@@ -651,7 +857,7 @@ export class ModelOrchestratorController extends Service {
           }
           self.setState(agent.session, result.state);
           agent.model.select(roleToSelection(result.targetRole));
-          self.writeTrace(agent.session.id, self.config.exitToolName, result.state, {
+          self.writeTrace(agent.session.id, curCfg.exitToolName, result.state, {
             executor: result.executorName,
             target: formatRole(result.targetRole),
           });
@@ -665,12 +871,13 @@ export class ModelOrchestratorController extends Service {
         },
       }),
     );
+    this.coreToolDisposers.push(exitDispose);
 
     this.syncReviewToolRegistration();
 
-    this.ctx.tools.register(
+    const enterDispose = this.ctx.tools.register(
       defineTool<{ report: string }, { phase: string; target: string; switchCount: number }>({
-        name: this.config.enterToolName,
+        name: regCfg.enterToolName,
         host: 'independent',
         description:
           'Return control from EXECUTE or REVIEW phase back to the LEAD model starting next step. Provide a factual status report or evidence-backed review findings.',
@@ -703,18 +910,19 @@ export class ModelOrchestratorController extends Service {
           ],
         },
         execute: async (args, exec) => {
+          const curCfg = self.requireConfig();
           const agent = exec.agent;
           if (!agent) {
-            throw new ToolContextUnavailableError(`${self.config.enterToolName} requires a calling agent`);
+            throw new ToolContextUnavailableError(`${curCfg.enterToolName} requires a calling agent`);
           }
           const current = self.getState(agent.session.id);
-          const result = enterPlanMode(current, { reason: args?.report }, self.config);
+          const result = enterPlanMode(current, { reason: args?.report }, curCfg);
           if (!result.ok) {
             throw new ToolArgsError([result.error]);
           }
           self.setState(agent.session, result.state);
           agent.model.select(roleToSelection(result.targetRole));
-          self.writeTrace(agent.session.id, self.config.enterToolName, result.state, {
+          self.writeTrace(agent.session.id, curCfg.enterToolName, result.state, {
             target: formatRole(result.targetRole),
           });
           return {
@@ -725,12 +933,14 @@ export class ModelOrchestratorController extends Service {
         },
       }),
     );
+    this.coreToolDisposers.push(enterDispose);
   }
 
   registerSlashCommand(): void {
-    if (!this.config.commandName) return;
+    const cfg = this.config;
+    if (!cfg?.commandName) return;
     const self = this;
-    const cmdName = this.config.commandName;
+    const cmdName = cfg.commandName;
     if (typeof this.ctx.inject === 'function') {
       this.ctx.inject(['commands'], (cmdCtx) => {
         cmdCtx.commands.register({
@@ -739,8 +949,15 @@ export class ModelOrchestratorController extends Service {
           input: {
             hint: '[status | models | planner <p>/<m> [effort] | executor [name] <p>/<m> [effort] | default <name> | reviewer <p>/<m>|off | cadence <n> | phase <lead|execute> | reset]',
           },
-          handler: (invocation: { agent?: AgentLike | null; rawInput?: string }) =>
-            handleSlashCommand(self, invocation),
+          handler: (invocation: { agent?: AgentLike | null; rawInput?: string }) => {
+            if (!self.isConfigured || !self.config) {
+              return {
+                kind: 'error',
+                text: 'Model Orchestrator is in standby mode (unconfigured). Configure roles in the Model Orchestrator sidebar first.',
+              };
+            }
+            return handleSlashCommand(self as unknown as CommandControllerSurface, invocation);
+          },
         });
       });
     }
@@ -748,28 +965,16 @@ export class ModelOrchestratorController extends Service {
 
   async [Service.init](): Promise<void> {
     const ctx = this.ctx;
+    this.initialized = true;
+    this.registerRoutes();
 
-    if (this.config.injectGuidance) {
-      const order = typeof ctx.systemPrompt.getSectionOrder === 'function'
-        ? ctx.systemPrompt.getSectionOrder('PLAN_POLICY') + 2
-        : 202;
-      ctx.systemPrompt.section({
-        name: 'model-orchestrator:policy',
-        retirement: 'Model Orchestrator orchestration is no longer active.',
-        order,
-        text: (context) => {
-          if (!context?.agent) return '';
-          return renderPolicyText(this.config);
-        },
-      });
+    if (this.isConfigured && this.config) {
+      this.activateRuntimeFeaturesIfNeeded();
+      void this.validateConfiguredRolesAtStartup();
     }
 
-    this.registerTools();
-    this.registerGate();
-    this.registerSlashCommand();
-    void this.validateConfiguredRolesAtStartup();
-
     ctx.on('agent/created', ({ agent }: { agent: AgentLike }) => {
+      if (!this.isConfigured || !this.config) return;
       this.initAgent(agent);
     });
 
@@ -782,11 +987,12 @@ export class ModelOrchestratorController extends Service {
 
     ctx.on('agent/pre-step', async ({ agent, messages, signal }: any, next: () => Promise<any>) => {
       const decision = await next();
-      if (decision.kind === 'reject' || signal?.aborted) return decision;
+      if (!this.isConfigured || !this.config || decision.kind === 'reject' || signal?.aborted) return decision;
+      const cfg = this.config;
 
       let current = this.getState(agent.session.id);
       if (
-        this.config.reviewOnUserMessage &&
+        cfg.reviewOnUserMessage &&
         current.phase === 'execute' &&
         !current.reviewDue &&
         Array.isArray(messages) &&
@@ -794,8 +1000,8 @@ export class ModelOrchestratorController extends Service {
       ) {
         const notice =
           `[plan review due] New user input arrived during execute phase. ` +
-          `All tools except \`${this.config.enterToolName}\` are now refused. ` +
-          `Call \`${this.config.enterToolName}\` with current progress so the planner can evaluate the updated request.`;
+          `All tools except \`${cfg.enterToolName}\` are now refused. ` +
+          `Call \`${cfg.enterToolName}\` with current progress so the planner can evaluate the updated request.`;
         const latched = latchReviewDue(current, 'user_message', notice);
         current = latched.state;
         this.setState(agent.session, current);
@@ -814,6 +1020,8 @@ export class ModelOrchestratorController extends Service {
     });
 
     ctx.on('tools/result', (exec: any, result: any) => {
+      if (!this.isConfigured || !this.config) return;
+      const cfg = this.config;
       const sessionId = exec?.agent?.session?.id;
       if (!sessionId) return;
       const current = this.getState(sessionId);
@@ -826,7 +1034,7 @@ export class ModelOrchestratorController extends Service {
       const outcome = onToolOutcome(
         current,
         { toolName: exec.name, isError, isGateDenial },
-        this.config,
+        cfg,
       );
       if (outcome.state !== current) {
         this.setState(exec.agent.session, outcome.state, outcome.latched);
@@ -840,7 +1048,8 @@ export class ModelOrchestratorController extends Service {
     });
 
     ctx.on('session/event', (session: { id: string }, event: any) => {
-      if (!event) return;
+      if (!event || !this.isConfigured || !this.config) return;
+      const cfg = this.config;
       if (event.type === 'step/start') {
         const startMs = typeof event.time === 'number' ? event.time : Date.now();
         this.stepStartTimes.set(session.id, startMs);
@@ -893,9 +1102,9 @@ export class ModelOrchestratorController extends Service {
         usage,
       };
 
-      const calls = inspectHandoffCalls(event, this.config);
+      const calls = inspectHandoffCalls(event, cfg);
 
-      const stepOutcome = onAssistantStepCompleted(current, calls, this.config);
+      const stepOutcome = onAssistantStepCompleted(current, calls, cfg);
       if (stepOutcome.action === 'plan_handback' && stepOutcome.targetRole) {
         const agent = ctx.agents?.get?.(session.id);
         this.setState(session, stepOutcome.state);
