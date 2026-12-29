@@ -3,6 +3,7 @@ import { formatRole, type ResolvedModelOrchestratorConfig } from './config.js';
 import {
   PLAN_EXECUTE_EVENT,
   createInitialState,
+  failedToolCalls,
   enterPlanMode,
   exitPlanMode,
   onAssistantStepCompleted,
@@ -282,6 +283,9 @@ function activeRoleForState(state: ModelOrchestratorState, config: ResolvedModel
   activeModel: string;
   activeRoleLabel: string;
 } {
+  if (!state.enabled) {
+    return { activeModel: '', activeRoleLabel: 'OFF' };
+  }
   if (state.phase === 'execute') {
     const execName = state.activeExecutor ?? config.defaultExecutor;
     const role = config.executors[execName] ?? config.executor;
@@ -319,6 +323,7 @@ export function foldSessionOrchestration(
   let totalOutputTokens = 0;
 
   if (Array.isArray(events)) {
+    const failed = failedToolCalls(events);
     for (const rawEvent of events) {
       if (!rawEvent || typeof rawEvent !== 'object') continue;
       const event = rawEvent as Record<string, unknown>;
@@ -329,11 +334,12 @@ export function foldSessionOrchestration(
       const step = typeof data.step === 'number' ? data.step : null;
 
       if (event.type === 'step/start') {
-        lastStepStartMs = time;
+        lastStepStartMs = state.enabled ? time : null;
         continue;
       }
 
       if (event.type === PLAN_EXECUTE_EVENT) {
+        lastStepStartMs = null;
         const p = (event.payload ?? event.data ?? event) as Record<string, unknown>;
         if (!p || (p.phase !== 'plan' && p.phase !== 'execute' && p.phase !== 'review')) continue;
         const activeExecutor =
@@ -343,6 +349,7 @@ export function foldSessionOrchestration(
         state = {
           ...state,
           phase: p.phase,
+          ...(typeof p.enabled === 'boolean' ? { enabled: p.enabled } : {}),
           activeExecutor,
           execInvocations:
             typeof p.execInvocations === 'number' && Number.isInteger(p.execInvocations) && p.execInvocations >= 0
@@ -370,6 +377,8 @@ export function foldSessionOrchestration(
         };
         continue;
       }
+
+      if (!state.enabled) continue;
 
       if (event.type === 'assistant/message') {
         const msg = (data.message ?? event.message ?? null) as Record<string, unknown> | null;
@@ -487,6 +496,7 @@ export function foldSessionOrchestration(
         const name = typeof data.name === 'string' ? data.name : '';
         const callId = extractCallId(data);
         if (callId && name) toolCallNames.set(callId, name);
+        if (failed.has(event)) continue;
         const args = parseJsonObject(data.arguments);
         const fromPhase = state.phase;
         if (name === config.exitToolName) {

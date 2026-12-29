@@ -59,7 +59,7 @@ stateDiagram-v2
 
 Users issue ordinary task prompts ("fix the bug in `retry_budget.py` and make tests pass") without naming modes, models, or handoff tools. Transitions are driven automatically by four runtime mechanisms:
 
-- **Static system-prompt policy (`model-orchestrator:policy`)**: Registered as a strictly static section (independent of `phase`, step count, and `reviewDue`) so prefix KV caches are never invalidated across switches; dynamic transitions and checkpoint notices flow exclusively through append-only tool results and `agent/pre-step` trailing notice messages.
+- **Static system-prompt policy (`model-orchestrator:policy`)**: Registered as a strictly static section (independent of `phase`, step count, and `reviewDue`) so phase switches preserve the policy prefix; dynamic transitions and checkpoint notices flow exclusively through append-only tool results and `agent/pre-step` trailing notice messages.
 - **Hard tool gate (`ctx.tools.guard()`)**:
   - In `plan` and `review` phases, mutating tools (`write`, `edit`, `apply_patch`, `str_replace_editor`, `Write`, `Edit`, `MultiEdit` — customizable via `writeTools`) are rejected before execution. Even if the Planner tries to edit files directly, the gate blocks the call and directs it to `delegate_execution`.
   - Whenever `reviewDue` latches in `execute` or `review` phase, **every** tool except `return_to_lead` is rejected, compelling the active model to submit a structured status report.
@@ -70,6 +70,8 @@ Users issue ordinary task prompts ("fix the bug in `retry_budget.py` and make te
 - **`PlanHandback` fallback & anti-reset guard**:
   - If `reviewDue` is latched and the active model ignores the gate by replying with plain text instead of calling `return_to_lead`, `PlanHandback` forcibly switches `agent.model.select(planner)` for the next step and injects a `[plan review]` warning.
   - Calling `delegate_execution` while already in `execute` phase (or `request_review` while in `review` phase) is rejected so an executor cannot reset its own step budget.
+
+Enabling or disabling orchestration can change the prompt prefix and affect prefix KV caching.
 
 ### Preserving Prefix KV Cache Across Model Switches
 

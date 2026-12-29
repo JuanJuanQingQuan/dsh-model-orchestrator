@@ -34,6 +34,8 @@ export interface ModelOrchestratorConfig {
   overridesPath?: string | false | null;
   initSessionWithPlanner?: boolean;
   injectGuidance?: boolean;
+  /** Default session-level enablement (default `true`). Set `false` for opt-in sessions that start OFF until `/orch on` or the Web UI toggle. */
+  defaultSessionEnabled?: boolean;
   tracePath?: string | null;
 }
 
@@ -57,6 +59,7 @@ export interface ResolvedModelOrchestratorConfig {
   readonly overridesPath: string | null | undefined;
   readonly initSessionWithPlanner: boolean;
   readonly injectGuidance: boolean;
+  readonly defaultSessionEnabled: boolean;
   readonly tracePath: string | null;
 }
 
@@ -111,6 +114,7 @@ const ALLOWED_TOP_KEYS = new Set([
   'overridesPath',
   'initSessionWithPlanner',
   'injectGuidance',
+  'defaultSessionEnabled',
   'tracePath',
 ]);
 
@@ -328,6 +332,11 @@ export function resolveConfig(raw: unknown): ResolvedModelOrchestratorConfig {
     ? true
     : Boolean(raw.injectGuidance);
 
+  if (raw.defaultSessionEnabled !== undefined && typeof raw.defaultSessionEnabled !== 'boolean') {
+    throw new Error('model-orchestrator config: defaultSessionEnabled must be a boolean');
+  }
+  const defaultSessionEnabled = raw.defaultSessionEnabled ?? true;
+
   let tracePath: string | null = null;
   if (raw.tracePath !== undefined && raw.tracePath !== null && raw.tracePath !== '') {
     tracePath = expandHome(assertNonEmptyString(raw.tracePath, 'tracePath'));
@@ -353,6 +362,7 @@ export function resolveConfig(raw: unknown): ResolvedModelOrchestratorConfig {
     overridesPath,
     initSessionWithPlanner,
     injectGuidance,
+    defaultSessionEnabled,
     tracePath,
   });
 }
@@ -400,6 +410,7 @@ export function applyConfigOverrides(
     overridesPath: baseConfig.overridesPath === undefined ? undefined : (baseConfig.overridesPath ?? false),
     initSessionWithPlanner: baseConfig.initSessionWithPlanner,
     injectGuidance: baseConfig.injectGuidance,
+    defaultSessionEnabled: baseConfig.defaultSessionEnabled,
     ...(baseConfig.tracePath ? { tracePath: baseConfig.tracePath } : {}),
   };
 

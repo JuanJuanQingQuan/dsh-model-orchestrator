@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Service } from '@deepseek-ai/cordis';
 
 import {
   resolveConfig,
@@ -24,6 +25,7 @@ import {
   PLAN_EXECUTE_EVENT,
   createInitialState,
   exitPlanMode,
+  enterPlanMode,
   requestReview,
   latchReviewDue,
   onAssistantStepCompleted,
@@ -35,6 +37,7 @@ import {
   toEventPayload,
 } from '../src/state.js';
 import { appendTrace, extractUsage } from '../src/trace.js';
+import { ModelOrchestratorController } from '../src/index.js';
 
 const BASE_CONFIG = resolveConfig({
   planner: { provider: 'planner-provider', model: 'planner-model', reasoningEffort: 'high' },
@@ -61,6 +64,7 @@ test('resolveConfig applies defaults and validates strictly', () => {
   assert.equal(BASE_CONFIG.failureHandbackThreshold, 2);
   assert.equal(BASE_CONFIG.reviewOnUserMessage, true);
   assert.equal(BASE_CONFIG.blockWriteInLead, true);
+  assert.equal(BASE_CONFIG.defaultSessionEnabled, true);
   assert.equal(BASE_CONFIG.exitToolName, 'delegate_execution');
   assert.equal(BASE_CONFIG.enterToolName, 'return_to_lead');
   assert.equal(BASE_CONFIG.commandName, 'orch');
@@ -105,6 +109,11 @@ test('resolveConfig applies defaults and validates strictly', () => {
   // Reject invalid / unknown fields / colliding tool names
   assert.throws(() => resolveConfig({ planner: { provider: 'p', model: 'm' } }), /executor/);
   assert.throws(() => resolveConfig({ ...BASE_CONFIG, bogus: 1 }), /unknown key/);
+  assert.throws(() => resolveConfig({
+    planner: BASE_CONFIG.planner,
+    executor: BASE_CONFIG.executor,
+    defaultSessionEnabled: 'false',
+  }), /defaultSessionEnabled/);
   assert.throws(() => resolveConfig({
     planner: { provider: 'p', model: 'm1' },
     executor: { provider: 'p', model: 'm2' },
@@ -388,6 +397,13 @@ test('runtime /orch slash command hot-swaps models, validates catalog, persists 
         ag.model.select(roleToSelection(role));
         return role;
       },
+      setSessionEnabled(ag, enabled) {
+        const cur = states.get(ag.session.id)!;
+        const next = { ...cur, enabled, phase: 'plan' as const, activeExecutor: null };
+        states.set(ag.session.id, next);
+        if (enabled) ag.model.select(roleToSelection(controller.config.planner));
+        return next;
+      },
     };
 
     const stRes = await handleSlashCommand(controller, { agent, rawInput: 'status' });
@@ -427,6 +443,236 @@ test('runtime /orch slash command hot-swaps models, validates catalog, persists 
     assert.equal((await handleSlashCommand(controller, { agent, rawInput: 'reset' })).kind, 'success');
     assert.equal(controller.config.planner.model, 'm-plan');
     assert.equal(fs.existsSync(ovrFile), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('disabled orchestration skips gates, step handling, and handoffs', () => {
+  const optInConfig = resolveConfig({
+    planner: { provider: 'planner-provider', model: 'planner-model', reasoningEffort: 'high' },
+    executor: { provider: 'executor-provider', model: 'executor-model', reasoningEffort: 'medium' },
+    reviewer: { provider: 'review-provider', model: 'review-model' },
+    defaultSessionEnabled: false,
+  });
+  assert.equal(optInConfig.defaultSessionEnabled, false);
+  assert.equal(applyConfigOverrides(optInConfig, { reviewCadence: 5 }).defaultSessionEnabled, false);
+
+  const s0 = createInitialState(optInConfig);
+  assert.equal(s0.enabled, false);
+  assert.equal(evaluateToolGate(s0, 'write', optInConfig, WRITE_TOOLS), undefined);
+  assert.equal(latchReviewDue(s0, 'cadence_cap', 'notice').latched, false);
+
+  const exitRes = exitPlanMode(s0, { plan: 'Do work' }, optInConfig);
+  assert.equal(exitRes.ok, false);
+  assert.match(exitRes.error, /\/orch on/);
+  const reviewRes = requestReview(s0, { scope: 'a.ts' }, optInConfig);
+  assert.equal(reviewRes.ok, false);
+  assert.match(reviewRes.error, /\/orch on/);
+  const enterRes = enterPlanMode(s0, { reason: 'done' }, optInConfig);
+  assert.equal(enterRes.ok, false);
+  assert.match(enterRes.error, /\/orch on/);
+
+  const step = onAssistantStepCompleted(
+    s0,
+    { calledEnterPlan: false, calledExitPlan: false, calledRequestReview: false },
+    optInConfig,
+  );
+  assert.equal(step.action, 'none');
+  assert.equal(step.state, s0);
+  const outcome = onToolOutcome(s0, { toolName: 'edit', isError: true, isGateDenial: false }, optInConfig);
+  assert.equal(outcome.latched, false);
+  assert.equal(outcome.state, s0);
+
+  const handoffReplay = replayStateFromEvents(
+    [
+      {
+        type: 'tool/call',
+        data: { name: 'delegate_execution', arguments: JSON.stringify({ brief: 'Do work' }) },
+      },
+    ],
+    optInConfig,
+  );
+  assert.equal(handoffReplay.enabled, false);
+  assert.equal(handoffReplay.phase, 'plan');
+  assert.equal(handoffReplay.switchCount, 0);
+});
+
+test('controller isolates and restores session toggles made through /orch', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-mo-optin-'));
+  try {
+    const listeners = new Map<string, Array<(...args: any[]) => any>>();
+    let promptSectionFn: ((context: { agent?: unknown }) => string) | null = null;
+    let guardFn: any = null;
+    let runOrch!: (invocation: Parameters<typeof handleSlashCommand>[1]) => ReturnType<typeof handleSlashCommand>;
+    const getPromptSectionFn = () =>
+      promptSectionFn as ((context: { agent?: unknown }) => string) | null;
+    const getGuardFn = () => guardFn as ((exec: any) => any) | null;
+    const registeredTools: string[] = [];
+    const selected: any[] = [];
+    const events: unknown[] = [];
+    const agent = {
+      session: { id: 's-optin', snapshotEvents: () => events.slice() },
+      model: { select: (sel: any) => selected.push(sel) },
+    };
+    const anotherAgent = { ...agent, session: { id: 's-untouched', events: [] } };
+    const ctx: any = {
+      reflect: { provide: () => {} },
+      dshHomePath: (name: string) => path.join(tmpDir, name),
+      llm: {
+        listProviders: () => [{ id: 'p-lead' }, { id: 'p-exec' }],
+        listModels: async (pid: string) =>
+          pid === 'p-lead' ? [{ id: 'm-lead', reasoningEfforts: ['high'] }] : [{ id: 'm-exec', reasoningEfforts: ['low'] }],
+        isModelInCatalog: async (pid: string, mid: string) =>
+          (pid === 'p-lead' && mid === 'm-lead') || (pid === 'p-exec' && mid === 'm-exec'),
+      },
+      tools: {
+        register: (tool: any) => {
+          registeredTools.push(tool?.name ?? '');
+          return () => {};
+        },
+        guard: (fn: any) => {
+          guardFn = fn;
+        },
+      },
+      systemPrompt: {
+        section: (spec: any) => {
+          promptSectionFn = spec.text;
+        },
+      },
+      agents: {
+        get: (id: string) => [agent, anotherAgent].find(({ session }) => session.id === id),
+        list: () => [agent, anotherAgent],
+      },
+      inject: (deps: string[], cb: (sub: any) => void) => {
+        if (deps.includes('connection')) {
+          cb({ connection: { fetch: { register: () => () => {} } } });
+        } else if (deps.includes('commands')) {
+          cb({ commands: { register: (command: { handler: typeof runOrch }) => { runOrch = command.handler; } } });
+        }
+      },
+      on: (event: string, fn: any) => {
+        const arr = listeners.get(event) ?? [];
+        arr.push(fn);
+        listeners.set(event, arr);
+      },
+    };
+
+    const rawConfig = {
+      planner: { provider: 'p-lead', model: 'm-lead', reasoningEffort: 'high' as const },
+      executors: { fast: { provider: 'p-exec', model: 'm-exec', reasoningEffort: 'low' as const } },
+      defaultExecutor: 'fast',
+      reviewer: { provider: 'p-lead', model: 'm-lead' },
+      defaultSessionEnabled: false,
+    };
+    const controller = new ModelOrchestratorController(ctx, rawConfig);
+    await controller[Service.init]();
+    assert.ok(getPromptSectionFn());
+    assert.ok(getGuardFn());
+    assert.ok(registeredTools.includes('delegate_execution'));
+
+    // Disabled session: no forced planner selection, no policy text, no gate denial.
+    controller.initAgent(agent);
+    controller.initAgent(anotherAgent);
+    assert.equal(selected.length, 0);
+    assert.equal(getPromptSectionFn()!({ agent }), '');
+    assert.equal(getGuardFn()!({ name: 'edit', agent }), undefined);
+
+    // Listeners stay silent while disabled.
+    const preStep = listeners.get('agent/pre-step')![0]!;
+    const decision = { kind: 'continue', messages: [] as any[] };
+    const preResult = await preStep(
+      { agent, messages: [{ source: { kind: 'user' } }], signal: undefined },
+      async () => decision,
+    );
+    assert.equal(preResult, decision);
+    listeners.get('tools/result')![0]!({ agent, name: 'read' }, { isError: true });
+    assert.equal(controller.getState(agent.session.id).consecutiveFailures, 0);
+    listeners.get('session/event')![0]!(
+      { id: agent.session.id },
+      { type: 'assistant/message', time: 10, data: { message: { content: [], source: {} } } },
+    );
+    assert.equal(controller.getSessionMetrics(agent.session.id), null);
+    assert.throws(() => controller.switchSessionPhase(agent, 'execute'), /\/orch on/);
+    const offStatus = await runOrch({ agent, rawInput: 'status' });
+    assert.equal(offStatus.kind, 'success');
+    assert.match(offStatus.text, /Session orchestration: OFF \(run \/orch on to enable\)/);
+    assert.equal((await runOrch({ rawInput: 'off' })).kind, 'error');
+    assert.equal((await runOrch({ rawInput: 'on' })).kind, 'error');
+
+    // Enabling restores planner selection, policy prompt, and gating for this session only.
+    assert.equal((await runOrch({ agent, rawInput: 'on' })).kind, 'success');
+    assert.equal(controller.getState(agent.session.id).phase, 'plan');
+    assert.equal(controller.getState(anotherAgent.session.id).enabled, false);
+    assert.equal(selected.length, 1);
+    assert.equal(selected[0]?.model, 'm-lead');
+    assert.match(getPromptSectionFn()!({ agent }), /p-lead\/m-lead/);
+    assert.equal(getGuardFn()!({ name: 'edit', agent })?.info?.code, 'PLAN_MODE_READ_ONLY');
+
+    controller.switchSessionPhase(agent, 'execute');
+    const repeatedOn = await runOrch({ agent, rawInput: 'on' });
+    assert.equal(repeatedOn.kind, 'success');
+    assert.doesNotMatch(repeatedOn.text, /\bLEAD\b|m-lead/);
+    assert.equal(controller.getState(agent.session.id).phase, 'execute');
+    assert.equal(selected.length, 2);
+    assert.equal(selected.at(-1)?.model, 'm-exec');
+
+    assert.equal((await runOrch({ agent, rawInput: 'off' })).kind, 'success');
+    assert.equal(selected.length, 2, 'Disabling must leave the current model selection untouched');
+    assert.equal(getPromptSectionFn()!({ agent }), '');
+    assert.equal(getGuardFn()!({ name: 'edit', agent }), undefined);
+
+    events.push({
+      type: 'tool/call', seq: 1, data: { name: 'delegate_execution', arguments: '{"brief":"while off"}' },
+    });
+    const normallyOn = new ModelOrchestratorController(ctx, { ...rawConfig, defaultSessionEnabled: true });
+    normallyOn.initAgent(agent);
+    assert.equal(normallyOn.getState(agent.session.id).enabled, false);
+    assert.equal(normallyOn.getState(agent.session.id).phase, 'plan');
+    assert.equal(selected.length, 2);
+    normallyOn.initAgent(anotherAgent);
+    assert.equal(normallyOn.getState(anotherAgent.session.id).enabled, true);
+
+    normallyOn.registerSlashCommand();
+    assert.equal((await runOrch({ agent, rawInput: 'on' })).kind, 'success');
+    assert.equal(normallyOn.getState(agent.session.id).phase, 'plan');
+    assert.equal(selected.at(-1)?.model, 'm-lead');
+    events.push({
+      type: 'tool/call', seq: 2, data: { name: 'delegate_execution', arguments: '{"brief":"after enabling"}' },
+    });
+    const agentWithLegacyEvents = { ...agent, session: { id: agent.session.id, events } };
+    for (const resumedAgent of [agent, agentWithLegacyEvents]) {
+      const restarted = new ModelOrchestratorController(ctx, rawConfig);
+      restarted.initAgent(resumedAgent);
+      assert.equal(restarted.getState(agent.session.id).enabled, true);
+      assert.equal(restarted.getState(agent.session.id).phase, 'execute');
+      assert.equal(selected.at(-1)?.model, 'm-exec');
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('failed enable leaves the session off and a later retry selects the planner', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-mo-retry-'));
+  try {
+    const ctx = { reflect: { provide() {} }, dshHomePath: (name: string) => path.join(tmpDir, name) };
+    const config = { planner: BASE_CONFIG.planner, executor: BASE_CONFIG.executor, defaultSessionEnabled: false };
+    const session = { id: 'retry', events: [] };
+    const broken = { session, model: { select() { throw new Error('selection failed'); } } };
+    const controller = new ModelOrchestratorController(ctx as any, config);
+    assert.throws(() => controller.setSessionEnabled(broken, true), /selection failed/);
+    assert.equal(controller.getState(session.id).enabled, false);
+    assert.equal(new ModelOrchestratorController(ctx as any, config).getState(session.id).enabled, false);
+
+    const selected: unknown[] = [];
+    const agent = { session, model: { select: (role: unknown) => selected.push(role) } };
+    const noHome = new ModelOrchestratorController({ reflect: ctx.reflect } as any, config);
+    assert.throws(() => noHome.setSessionEnabled(agent, true), /dshHomePath/);
+    assert.equal(noHome.getState(session.id).enabled, false);
+    controller.setSessionEnabled(agent, true);
+    assert.deepEqual(selected, [roleToSelection(config.planner)]);
+    assert.equal(new ModelOrchestratorController(ctx as any, config).getState(session.id).enabled, true);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -486,6 +732,23 @@ test('hasSessionHistory and replayStateFromEvents reconstruct native DSH 0.3.x h
   assert.equal(afterReturn.activeExecutor, null);
 });
 
+test('replayStateFromEvents ignores native handoffs with a matching failed result', () => {
+  const call = {
+    type: 'tool/call',
+    data: { callId: 'handoff-1', name: 'delegate_execution', arguments: '{"brief":"Do work"}' },
+  };
+  const result = (isError: boolean) => ({
+    type: 'tool/result',
+    data: { message: { toolCallId: 'handoff-1', isError } },
+  });
+  const failed = replayStateFromEvents([call, result(true)], MULTI_CONFIG);
+  assert.equal(failed.phase, 'plan');
+  assert.equal(failed.switchCount, 0);
+  const successful = replayStateFromEvents([call, result(false)], MULTI_CONFIG);
+  assert.equal(successful.phase, 'execute');
+  assert.equal(successful.switchCount, 1);
+});
+
 test('validateRoleAgainstCatalog rejects unsupported reasoningEffort and formatStatusReport shows session metrics', async () => {
   const ctx: any = {
     llm: {
@@ -523,6 +786,7 @@ test('validateRoleAgainstCatalog rejects unsupported reasoningEffort and formatS
     updateRoles: async () => cfg,
     resetRoles: async () => cfg,
     switchSessionPhase: () => cfg.planner,
+    setSessionEnabled: () => st,
   };
   const report = formatStatusReport(surface, 's-metrics', 'orch');
   assert.match(report, /Metrics : steps=4, llmTime=12\.5s, cacheHit=80\.0%, out=1500/);

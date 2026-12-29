@@ -17,7 +17,7 @@ At runtime, the plugin registers a static policy section, intercepts tool calls 
 ```mermaid
 flowchart TB
     Init["agent/created"] --> Sel["agent.model.select(planner)<br/>(LEAD phase)"]
-    SP["ctx.systemPrompt.section()<br/>static policy"] -. "never mutates" .-> Step["Model Step"]
+    SP["ctx.systemPrompt.section()<br/>static policy"] -. "static while enabled" .-> Step["Model Step"]
     Sel --> Step
 
     Step --> |"tool call"| Gate["ctx.tools.guard()"]
@@ -35,14 +35,14 @@ flowchart TB
 ```
 
 - **No core session-log pollution**: Active phase state stays in memory; optional `tracePath` writes a separate JSONL cost ledger.
-- **Static prefix, dynamic tail**: Only tool results and trailing `agent/pre-step` notices change across phases, protecting prefix KV caches.
+- **Static prefix, dynamic tail**: Phase changes use tool results and trailing `agent/pre-step` notices. Enabling or disabling orchestration can change the prompt prefix and affect prefix KV caches.
 
 For the phase state machine, prefix KV cache sequence diagram, and intelligence-demand design rationale, see [docs/DESIGN.md](docs/DESIGN.md) | [docs/DESIGN.zh-CN.md](docs/DESIGN.zh-CN.md).
 
 ## Highlights
 
 - **Same-trajectory model switching (vendor-agnostic)**: Works with any provider and model configured in DSH. Both models share one append-only session history with a static tool catalog, avoiding isolated-subagent summary loss and preserving prefix KV caches.
-- **Zero-prompt automatic handoffs**: Users write normal task prompts. Sessions start in read-only `plan` mode; mutating tools are blocked by `ctx.tools.guard()`, guiding the Planner to investigate first and hand off a concrete `<brief>` via `delegate_execution`.
+- **Zero-prompt automatic handoffs**: Users write normal task prompts. Enabled sessions start in read-only `plan` mode; mutating tools are blocked by `ctx.tools.guard()`, guiding the Planner to investigate first and hand off a concrete `<brief>` via `delegate_execution`.
 - **Hard supervision checkpoints (`reviewDue` + `PlanHandback`)**: Execution automatically latches a review checkpoint when hitting `reviewCadence` (default `15` steps), `failureHandbackThreshold` (default `2` consecutive tool errors), or new user input. Once latched, all tools except `return_to_lead` are refused; if the model replies with plain text instead, `PlanHandback` forcibly returns control to the Planner.
 - **Named multi-executor tiers, optional reviewer & explicit per-role `reasoningEffort`**: Configure a single `executor` or named `executors` (e.g., `fast`, `light`), plus an optional read-only `reviewer` (`request_review`). Setting explicit `reasoningEffort` per role is strongly recommended (when a dedicated `reviewer` is enabled, pairing a fast `low`/`medium` `planner` with a `high` `reviewer` prevents runaway single-step thinking timeouts and eliminates duplicate Lead/Reviewer reasoning). Both startup checks and `/orch` validate `reasoningEffort` against model catalogs.
 - **Hot-swap models without restarting (`/orch` slash command)**: Inspect or switch `planner`, `executors`, `reviewer`, `reviewCadence`, or active session phase directly from the DSH Web/TUI chat input box with zero LLM token cost, persisted automatically to `$DSH_HOME/orchestrator-overrides.json`.
@@ -134,10 +134,11 @@ When running `dsh web`, the plugin mounts two native panels automatically (with 
 
 ## Runtime Model Switching (`/orch` Slash Command)
 
-Inside the DSH Web UI or TUI composer, type `/orch` to inspect or hot-swap roles immediately (runs on the host with zero LLM token usage, validates against mounted catalogs, and persists to `$DSH_HOME/orchestrator-overrides.json`):
+Inside the DSH Web UI or TUI composer, type `/orch` to inspect or switch session orchestration and roles immediately. Role overrides are validated against mounted catalogs and persisted to `$DSH_HOME/orchestrator-overrides.json`:
 
 ```text
-/orch status                                        Show current session phase, step count, and bound models
+/orch on | off                                      Enable or disable orchestration for this session (aliases: enable | disable)
+/orch status                                        Show session enablement, phase, step count, and bound models
 /orch models                                        List all available <provider>/<model> routes in DSH
 /orch planner <provider>/<model> [effort]           Switch planner model (e.g. /orch planner my-prov/strong-v2 high)
 /orch executor [name] <provider>/<model> [effort]   Update default executor or add/update named tier [name]
@@ -147,6 +148,22 @@ Inside the DSH Web UI or TUI composer, type `/orch` to inspect or hot-swap roles
 /orch phase <lead|plan|execute> [executor]          Manually flip the current session phase
 /orch reset                                         Clear persisted overrides and restore initial YAML config
 ```
+
+### Enable orchestration on demand
+
+New sessions start with orchestration enabled by default. To opt in per task, set `defaultSessionEnabled: false` under the plugin's `config` alongside your roles. Use `/orch on`, `/orch off`, or the **Orchestration** tab in a live Web session.
+
+| Action | Effect on this session |
+| --- | --- |
+| Disable | Keep the current model. The plugin stops injecting policy, gating ordinary tools and counting steps. Handoff tools remain registered but reject calls. Other plugins retain their own restrictions. |
+| Enable from OFF | Select the planner, enter `LEAD`, and reset phase counters, consecutive failures and the review lock. |
+| Enable when already on | Keep the current phase, model and budget. |
+
+Each session stores its switch settings and transcript offsets under `$DSH_HOME/orchestrator-sessions/`. Explicit choices survive restarts and `/orch reset` without requiring `tracePath`. The switch adds no custom events to the DSH log. A host without `dshHomePath` rejects switch changes because it cannot persist them. Tool calls cannot enable orchestration.
+
+`initSessionWithPlanner` controls initial model selection only. `injectGuidance` controls policy injection only. With `config: {}`, configure roles in the global panel first.
+
+**Check isolation** by starting sessions A and B with the default off. In A, run `/orch on`, `/orch phase execute`, then `/orch on` again. Check `/orch status` in both sessions. A should still show `EXECUTE` and B should show `OFF`. Disable A in the Web tab, restart and resume A. It should stay off until you enable it again, which returns it to `LEAD`.
 
 Other DSH plugins can also call `ctx.modelOrchestrator.updateRoles(patch, { agent })` and `ctx.modelOrchestrator.resetRoles({ agent })` programmatically.
 
@@ -171,8 +188,9 @@ Other DSH plugins can also call `ctx.modelOrchestrator.updateRoles(patch, { agen
 | `reviewToolName` | No | `request_review` | Tool name for switching to `reviewer` |
 | `commandName` | No | `'orch'` | Slash command name registered in Web/TUI (`false` disables) |
 | `overridesPath` | No | `$DSH_HOME/orchestrator-overrides.json` | File persisting `/orch` runtime changes (`false` disables) |
+| `defaultSessionEnabled` | No | `true` | Boolean default for session orchestration; set `false` to enable individual sessions on demand |
 | `initSessionWithPlanner` | No | `true` | Select `planner` automatically on fresh sessions |
-| `injectGuidance` | No | `true` | Register static `model-orchestrator:policy` system-prompt section (preserves prefix KV cache) |
+| `injectGuidance` | No | `true` | Inject the `model-orchestrator:policy` system-prompt section while enabled |
 | `tracePath` | No | `null` | Optional JSONL trace output path (supports `~/`) |
 
 > **Standby mode (`config: {}`)**: Bundle installation ships [`cordis.patch.yml`](cordis.patch.yml) with `config: {}` so the plugin loads in zero-overhead standby mode until `planner` and `executor`/`executors` are configured via `cordis.patch.yml`, `/orch`, or the **Model orchestrator** Web GUI sidebar panel.

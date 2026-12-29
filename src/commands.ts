@@ -10,7 +10,7 @@ import {
 import type { ModelOrchestratorState } from './state.js';
 
 export interface AgentLike {
-  session: { id: string; events?: unknown[] };
+  session: { id: string; events?: readonly unknown[]; seq?: number; snapshotEvents?: () => readonly unknown[] };
   model: { select: (selection: unknown) => void };
 }
 
@@ -40,6 +40,7 @@ export interface CommandControllerSurface {
     targetPhase: 'plan' | 'execute',
     executorArg?: string,
   ): Readonly<ModelRoleConfig>;
+  setSessionEnabled(agent: AgentLike, enabled: boolean): ModelOrchestratorState;
 }
 
 export interface SlashCommandResult {
@@ -124,21 +125,25 @@ export function formatStatusReport(
   const lines = ['[Model Orchestrator Status]'];
 
   if (st) {
-    const phaseExtra = st.phase === 'execute'
-      ? ` (executor="${st.activeExecutor ?? cfg.defaultExecutor}", steps=${st.execInvocations}/${st.reviewCadence || 'off'}, failures=${st.consecutiveFailures})`
-      : st.phase === 'review'
-        ? ` (steps=${st.reviewInvocations}/${cfg.maxReviewSteps || 'off'})`
-        : '';
-    lines.push(
-      `Session phase: ${st.phase.toUpperCase()}${phaseExtra}${st.reviewDue ? ` [reviewDue: ${st.reviewDueReason}]` : ''} | switches: ${st.switchCount}`,
-    );
-    const metrics = sessionId ? controller.getSessionMetrics?.(sessionId) : null;
-    if (metrics && metrics.steps > 0) {
-      const totalIn = metrics.totalUncachedInputTokens + metrics.totalCacheReadTokens;
-      const hitStr = totalIn > 0 ? `${((metrics.totalCacheReadTokens / totalIn) * 100).toFixed(1)}%` : 'n/a';
+    if (!st.enabled) {
+      lines.push(`Session orchestration: OFF (run /${cmdName ?? 'orch'} on to enable)`);
+    } else {
+      const phaseExtra = st.phase === 'execute'
+        ? ` (executor="${st.activeExecutor ?? cfg.defaultExecutor}", steps=${st.execInvocations}/${st.reviewCadence || 'off'}, failures=${st.consecutiveFailures})`
+        : st.phase === 'review'
+          ? ` (steps=${st.reviewInvocations}/${cfg.maxReviewSteps || 'off'})`
+          : '';
       lines.push(
-        `Metrics : steps=${metrics.steps}, llmTime=${(metrics.totalDurationMs / 1000).toFixed(1)}s, cacheHit=${hitStr}, out=${metrics.totalOutputTokens}`,
+        `Session phase: ${st.phase.toUpperCase()}${phaseExtra}${st.reviewDue ? ` [reviewDue: ${st.reviewDueReason}]` : ''} | switches: ${st.switchCount}`,
       );
+      const metrics = sessionId ? controller.getSessionMetrics?.(sessionId) : null;
+      if (metrics && metrics.steps > 0) {
+        const totalIn = metrics.totalUncachedInputTokens + metrics.totalCacheReadTokens;
+        const hitStr = totalIn > 0 ? `${((metrics.totalCacheReadTokens / totalIn) * 100).toFixed(1)}%` : 'n/a';
+        lines.push(
+          `Metrics : steps=${metrics.steps}, llmTime=${(metrics.totalDurationMs / 1000).toFixed(1)}s, cacheHit=${hitStr}, out=${metrics.totalOutputTokens}`,
+        );
+      }
     }
   }
 
@@ -158,7 +163,7 @@ export function formatStatusReport(
   }
   if (cmdName) {
     lines.push(
-      `Usage   : /${cmdName} status | models | planner <p>/<m> [effort] | executor [name] <p>/<m> [effort] | default <name> | reviewer <p>/<m> [effort]|off | cadence <n> | phase <lead|execute> | reset`,
+      `Usage   : /${cmdName} status | on | off | models | planner <p>/<m> [effort] | executor [name] <p>/<m> [effort] | default <name> | reviewer <p>/<m> [effort]|off | cadence <n> | phase <lead|execute> | reset`,
     );
   }
   return lines.join('\n');
@@ -348,6 +353,29 @@ export async function handleSlashCommand(
       return {
         kind: 'success',
         text: formatStatusReport(controller, agent?.session?.id, cmdName),
+      };
+    }
+
+    if (sub === 'on' || sub === 'enable') {
+      if (!agent) throw new Error('No active session agent to enable orchestration.');
+      const alreadyOn = controller.getState(agent.session.id).enabled;
+      const state = controller.setSessionEnabled(agent, true);
+      if (alreadyOn) {
+        const phase = state.phase === 'plan' ? 'LEAD' : state.phase.toUpperCase();
+        return { kind: 'success', text: `Orchestration already enabled. Current phase: ${phase}.` };
+      }
+      return {
+        kind: 'success',
+        text: `Enabled orchestration for this session (LEAD -> ${formatRole(controller.config.planner)}).`,
+      };
+    }
+
+    if (sub === 'off' || sub === 'disable') {
+      if (!agent) throw new Error('No active session agent to disable orchestration.');
+      controller.setSessionEnabled(agent, false);
+      return {
+        kind: 'success',
+        text: 'Disabled orchestration for this session. Tools and model selection are no longer gated.',
       };
     }
 

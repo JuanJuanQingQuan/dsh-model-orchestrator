@@ -59,7 +59,7 @@ stateDiagram-v2
 
 使用时只管按平时习惯提业务需求（比如「修好 `retry_budget.py` 的边界 bug 并跑通单测」），不用在提问里提模式名、模型名或交接工具。切换动作由插件内部的运行时机制闭环触发：
 
-- **静态系统提示词（`model-orchestrator:policy`）**：通过 `ctx.systemPrompt.section()` 注册严格静态的角色与分工策略（不随 `phase`、步数或 `reviewDue` 变化），确保切换阶段时不破坏前缀 KV Cache；动态阶段变更与复查提醒仅通过只追加的 tool result 与 `agent/pre-step` 尾部 notice 消息传递。
+- **静态系统提示词（`model-orchestrator:policy`）**：通过 `ctx.systemPrompt.section()` 注册严格静态的角色与分工策略（不随 `phase`、步数或 `reviewDue` 变化），让阶段切换保留策略前缀；动态阶段变更与复查提醒仅通过只追加的 tool result 与 `agent/pre-step` 尾部 notice 消息传递。启用或关闭编排可能改变提示前缀，影响前缀 KV Cache。
 - **工具硬门控（`ctx.tools.guard()`）**：
   - `plan` 与 `review` 阶段直接拦截写文件工具（默认含 `write`、`edit`、`apply_patch`、`str_replace_editor`、`Write`、`Edit`、`MultiEdit`，支持经 `writeTools` 自定义）。强模型就算想顺手直接改代码也会被拦回，只能走 `delegate_execution` 交棒。
   - `execute` 或 `review` 阶段一旦锁存 `reviewDue`，除 `return_to_lead` 外的**全部工具**都会被拒绝，逼当前模型先交出一份包含已完成项、测试结果和卡点的状态报告。

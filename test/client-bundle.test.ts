@@ -902,6 +902,13 @@ test('SessionTab renders initial state, live execute state, expandable handoff, 
       assert.ok(switchButtons.length >= 2, 'Manual switch buttons must render');
       assert.ok(switchButtons.every((b) => !b.props.disabled), 'Switch buttons must be enabled when live');
 
+      const disableButtons = findAll(
+        tree,
+        (n) => n.type === 'button' && /Disable orchestration|关闭编排/.test(textOf(n)),
+      );
+      assert.ok(disableButtons.length >= 1, 'Live session must show Disable orchestration button');
+      assert.equal(disableButtons[0]!.props.disabled, false);
+
       // Handoff expandable button starts collapsed
       const expandButton = findAll(
         tree,
@@ -1002,14 +1009,102 @@ test('SessionTab renders initial state, live execute state, expandable handoff, 
       assert.ok(switchButtons.length >= 2);
       assert.ok(switchButtons.every((b) => b.props.disabled === true), 'Switch buttons must be disabled when offline');
 
+      const disableButtons = findAll(
+        tree,
+        (n) => n.type === 'button' && /Disable orchestration|关闭编排/.test(textOf(n)),
+      );
+      assert.ok(disableButtons.length >= 1);
+      assert.ok(disableButtons.every((b) => b.props.disabled === true), 'Toggle must be disabled when offline');
+
+      runtime.unmount();
+    }
+
+    // Disabled session: shows OFF + Enable orchestration, phase controls disabled
+    {
+      const actions: unknown[] = [];
+      let enabled = false;
+      const { runtime, SessionTab } = setupSessionTest(localeId, async (url: string, init: any) => {
+        if (url === 'api/model-orchestrator/action') {
+          const body = JSON.parse(init.body);
+          actions.push(body);
+          enabled = body.enabled;
+          return { status: 200, async json() { return { ok: true, value: { enabled } }; } };
+        }
+        if (url === 'api/model-orchestrator/global') {
+          return { status: 200, async json() { return { ok: true, value: makeGlobalPayload() }; } };
+        }
+        return {
+          status: 200,
+          async json() {
+            return {
+              ok: true,
+              value: makeSessionPayload({
+                currentState: {
+                  ...makeSessionPayload().currentState,
+                  enabled,
+                  phase: 'plan',
+                  activeExecutor: null,
+                  reviewDue: true,
+                  reviewDueReason: 'cadence_cap',
+                },
+              }),
+            };
+          },
+        };
+      });
+      const props = {
+        sessionId: 'sess-disabled',
+        useSession: (selector: (s: any) => any) => selector({ seq: 1 }),
+      };
+      runtime.render(SessionTab, props);
+      const tree = await runtime.flush(SessionTab, props);
+      const text = textOf(tree);
+      assert.match(text, /OFF|已关闭/);
+      assert.match(text, /Enable orchestration|开启编排/);
+      const enableButtons = findAll(
+        tree,
+        (n) => n.type === 'button' && /Enable orchestration|开启编排/.test(textOf(n)),
+      );
+      assert.ok(enableButtons.length >= 1, 'Disabled session must show Enable orchestration button');
+      assert.equal(enableButtons[0]!.props.disabled, false, 'Enable button should be enabled when live');
+      const phaseButtons = findAll(
+        tree,
+        (n) => n.type === 'button' && /Switch to LEAD|Switch to EXECUTE|切回 LEAD|切入 EXECUTE/.test(textOf(n)),
+      );
+      assert.ok(phaseButtons.length >= 2);
+      assert.ok(phaseButtons.every((b) => b.props.disabled === true), 'Phase switch controls must be disabled while orchestration is off');
+
+      // A stale reviewDue flag must not surface a "tools are gated" warning while orchestration is off.
+      const reviewDueBanners = findAll(
+        tree,
+        (n) => typeof n.props?.className === 'string' && n.props.className.includes('dmo-review-due'),
+      );
+      assert.equal(reviewDueBanners.length, 0, 'reviewDue banner must not render while orchestration is off');
+      assert.doesNotMatch(text, /Active model|当前生效模型/, 'Active model readout must be hidden while orchestration is off');
+
+      enableButtons[0]!.props.onClick();
+      await runtime.flush(SessionTab, props); // The action schedules a new session fetch.
+      const afterEnable = await runtime.flush(SessionTab, props);
+      const disable = findAll(afterEnable, (n) =>
+        n.type === 'button' && /Disable orchestration|关闭编排/.test(textOf(n)))[0];
+      assert.ok(disable);
+      disable.props.onClick();
+      await runtime.flush(SessionTab, props);
+      const afterDisable = await runtime.flush(SessionTab, props);
+      assert.match(textOf(afterDisable), /Enable orchestration|开启编排/);
+      assert.deepEqual(actions, [
+        { type: 'set_enabled', sessionId: props.sessionId, enabled: true },
+        { type: 'set_enabled', sessionId: props.sessionId, enabled: false },
+      ]);
       runtime.unmount();
     }
 
     // 404 session_not_found -> friendly new/empty session state, not red error banner
-    {
+    for (const defaultSessionEnabled of [true, false]) {
       const { runtime, SessionTab } = setupSessionTest(localeId, async (url: string) => {
         if (url === 'api/model-orchestrator/global') {
-          return { status: 200, async json() { return { ok: true, value: makeGlobalPayload() }; } };
+          const value = makeGlobalPayload({ config: { ...makeGlobalPayload().config, defaultSessionEnabled } });
+          return { status: 200, async json() { return { ok: true, value }; } };
         }
         return {
           status: 404,
@@ -1030,7 +1125,12 @@ test('SessionTab renders initial state, live execute state, expandable handoff, 
       const tree = await runtime.flush(SessionTab, props);
       const text = textOf(tree);
       assert.match(text, /New|Empty|新会话|空会话/);
-      assert.match(text, /LEAD/);
+      if (defaultSessionEnabled) {
+        assert.match(text, /LEAD/);
+      } else {
+        assert.match(text, /OFF|已关闭/);
+        assert.doesNotMatch(text, /LEAD/);
+      }
       const errorBanners = findAll(
         tree,
         (n) =>

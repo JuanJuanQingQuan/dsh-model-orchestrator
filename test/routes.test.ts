@@ -110,6 +110,10 @@ function createHarness() {
       st = { ...st, phase: target, activeExecutor: target === 'execute' ? cfg.defaultExecutor : null };
       return target === 'execute' ? cfg.executor : cfg.planner;
     },
+    setSessionEnabled: (_agent, enabled) => {
+      st = { ...st, enabled, phase: 'plan', activeExecutor: null };
+      return st;
+    },
   };
 
   registerOrchestratorRoutes(controller);
@@ -219,6 +223,48 @@ test('routes serve global, session (live/cold/404), and action endpoints', async
   assert.equal(swRes.ok, true);
   assert.equal(swRes.value.phase, 'execute');
 
+  const disableRes = await (
+    await routes.get('/api/model-orchestrator/action')!(
+      new Request('http://localhost/api/model-orchestrator/action', {
+        method: 'POST',
+        body: JSON.stringify({ type: 'set_enabled', sessionId: 'live-1', enabled: false }),
+      }),
+    )
+  ).json();
+  assert.equal(disableRes.ok, true);
+  assert.equal(disableRes.value.enabled, false);
+  assert.equal(disableRes.value.phase, 'plan');
+
+  const enableRes = await (
+    await routes.get('/api/model-orchestrator/action')!(
+      new Request('http://localhost/api/model-orchestrator/action', {
+        method: 'POST',
+        body: JSON.stringify({ type: 'set_enabled', sessionId: 'live-1', enabled: true }),
+      }),
+    )
+  ).json();
+  assert.equal(enableRes.ok, true);
+  assert.equal(enableRes.value.enabled, true);
+  assert.equal(enableRes.value.phase, 'plan');
+
+  const badEnabledRes = await routes.get('/api/model-orchestrator/action')!(
+    new Request('http://localhost/api/model-orchestrator/action', {
+      method: 'POST',
+      body: JSON.stringify({ type: 'set_enabled', sessionId: 'live-1', enabled: 'yes' }),
+    }),
+  );
+  assert.equal(badEnabledRes.status, 400);
+  assert.equal((await badEnabledRes.json()).error.code, 'bad_request');
+
+  const offlineToggleRes = await routes.get('/api/model-orchestrator/action')!(
+    new Request('http://localhost/api/model-orchestrator/action', {
+      method: 'POST',
+      body: JSON.stringify({ type: 'set_enabled', sessionId: 'cold-1', enabled: false }),
+    }),
+  );
+  assert.equal(offlineToggleRes.status, 409);
+  assert.equal((await offlineToggleRes.json()).error.code, 'session_offline');
+
   const offlineRes = await routes.get('/api/model-orchestrator/action')!(
     new Request('http://localhost/api/model-orchestrator/action', {
       method: 'POST',
@@ -281,7 +327,7 @@ test('ModelOrchestratorController boots in standby mode with {} config, activate
       reflect: {
         provide: () => {},
       },
-      dshHomePath: () => overridesFile,
+      dshHomePath: (name: string) => path.join(tmpDir, name),
       llm: {
         listProviders: () => [{ id: 'p-lead' }, { id: 'p-exec' }],
         listModels: async (pid: string) =>
@@ -343,6 +389,7 @@ test('ModelOrchestratorController boots in standby mode with {} config, activate
     };
 
     const controller = new ModelOrchestratorController(ctx, {} as any);
+    assert.equal(controller.overridesFilePath, overridesFile);
     assert.equal(controller.isConfigured, false);
     assert.equal(controller.config, null);
     assert.equal(controller.hasActiveOverrides(), false);
@@ -389,6 +436,15 @@ test('ModelOrchestratorController boots in standby mode with {} config, activate
     assert.equal(partialActivateBody.error.code, 'action_failed');
     assert.match(partialActivateBody.error.message, /Initial configuration requires both planner and executor/);
     assert.equal(controller.isConfigured, false);
+
+    const standbyToggleHttp = await routes.get('/api/model-orchestrator/action')!(
+      new Request('http://localhost/api/model-orchestrator/action', {
+        method: 'POST',
+        body: JSON.stringify({ type: 'set_enabled', sessionId: 'sess-a', enabled: false }),
+      }),
+    );
+    assert.equal(standbyToggleHttp.status, 400);
+    assert.equal((await standbyToggleHttp.json()).error.code, 'not_configured');
 
     const activateRes = await (
       await routes.get('/api/model-orchestrator/action')!(
