@@ -66,51 +66,49 @@ See the full playbook in [AGENT_INSTALL.md](AGENT_INSTALL.md).
 ```bash
 npm install --legacy-peer-deps
 npm run build
-dsh plugin --profile web add /absolute/path/to/dsh-model-orchestrator
+dsh plugin --profile web add file:/absolute/path/to/dsh-model-orchestrator
 ```
 
-> If `dsh plugin add` fails with `ERR_PNPM_ADDING_TO_ROOT` on workspace-backed profiles, point `cordis.patch.yml` directly at `/absolute/path/to/dsh-model-orchestrator/dist/index.js` and symlink the host DSH `node_modules/@deepseek-ai` directory into the plugin's `node_modules/@deepseek-ai`. See [AGENT_INSTALL.md](AGENT_INSTALL.md).
+> If pnpm reports `ERR_PNPM_ADDING_TO_ROOT`, confirm the Web profile is the intended workspace root and retry with `add -w file:` in place of `add file:`.
 
-### 2. Add to `~/.dsh/cordis.patch.yml`
+### 2. Configure roles in the Web profile
 
-DSH loads `~/.dsh/cordis.patch.yml` automatically across profiles (or use `~/.dsh/profiles/web/cordis.patch.yml` for `web` only). Configure your models in `Settings -> Models` or `cordis.patch.yml`, then enable `model-orchestrator` (see [examples/model-orchestrator.patch.yml](examples/model-orchestrator.patch.yml)):
+Configure models in DSH under `Settings → Models`. The bundle already inserts `model-orchestrator`. Override that row by `id` in `~/.dsh/profiles/web/cordis.patch.yml`. If you previously inserted it manually, keep your roles and settings and replace the duplicate insert with the structure below. Each override replaces the entire `config`. The shared `~/.dsh/cordis.patch.yml` loads later and may override profile settings. See the [full example](examples/model-orchestrator.patch.yml).
 
 ```yaml
 # Optionally disable built-in plan-mode (its tool is `exit_plan_mode`, so no name collision with `delegate_execution`) to avoid two separate planning flows
 - id: plan-mode
   disabled: true
 
-- insert:
-    - id: model-orchestrator
-      name: dsh-model-orchestrator
-      config:
-        planner:
-          provider: <your-planner-provider>
-          model: <your-planner-model>
-          # Explicit reasoningEffort avoids unbounded single-step thinking; with a dedicated reviewer, low/medium keeps Lead fast and non-duplicative
-          reasoningEffort: low
-        executors:
-          fast:
-            provider: <your-fast-executor-provider>
-            model: <your-fast-executor-model>
-            reasoningEffort: high
-            description: "primary high-throughput coding, scans, builds, and tests"
-          light:
-            provider: <your-light-executor-provider>
-            model: <your-light-executor-model>
-            reasoningEffort: low
-            description: "lightweight scoped edits and log extraction"
-        defaultExecutor: fast
-        reviewer:
-          provider: <your-reviewer-provider>
-          model: <your-reviewer-model>
-          reasoningEffort: high
-          description: "read-only deep review (contracts, logic, concurrency, security)"
-        reviewCadence: 15
-        maxReviewSteps: 8
-        failureHandbackThreshold: 2
-        reviewOnUserMessage: true
-        tracePath: ~/.dsh/orchestrator-trace.jsonl
+- id: model-orchestrator
+  config:
+    planner:
+      provider: <your-planner-provider>
+      model: <your-planner-model>
+      # Explicit reasoningEffort avoids unbounded single-step thinking; with a dedicated reviewer, low/medium keeps Lead fast and non-duplicative
+      reasoningEffort: low
+    executors:
+      fast:
+        provider: <your-fast-executor-provider>
+        model: <your-fast-executor-model>
+        reasoningEffort: high
+        description: "primary high-throughput coding, scans, builds, and tests"
+      light:
+        provider: <your-light-executor-provider>
+        model: <your-light-executor-model>
+        reasoningEffort: low
+        description: "lightweight scoped edits and log extraction"
+    defaultExecutor: fast
+    reviewer:
+      provider: <your-reviewer-provider>
+      model: <your-reviewer-model>
+      reasoningEffort: high
+      description: "read-only deep review (contracts, logic, concurrency, security)"
+    reviewCadence: 15
+    maxReviewSteps: 8
+    failureHandbackThreshold: 2
+    reviewOnUserMessage: true
+    tracePath: ~/.dsh/orchestrator-trace.jsonl
 ```
 
 For a single executor, pass `executor: { provider, model, reasoningEffort? }` instead of `executors`.
@@ -118,10 +116,9 @@ For a single executor, pass `executor: { provider, model, reasoningEffort? }` in
 ### 3. Verify and Launch
 
 ```bash
+# Check for exactly one model-orchestrator entry in the composed profile.
+# The dump does not load plugin code. Verify the sidebar panel after startup.
 dsh --profile web --dump-config
-# Note: --dump-config validates YAML merging only and does NOT import plugin modules.
-# Run a 1-step smoke check to confirm zero "failed to import" warnings and a `session_init` row in tracePath:
-dsh --profile headless --json "Reply OK only."
 dsh web
 ```
 
@@ -131,6 +128,8 @@ When running `dsh web`, the plugin mounts two native panels automatically (with 
 
 - **Left Sidebar Global Panel (`Model orchestrator`)**: Supports zero-config standby initialization when `cordis.patch.yml` starts with `config: {}`, live role mapping updates for **Planner (`LEAD`)**, named **Executors** (add/edit/delete tiers and switch **Default**), and optional read-only **Reviewer**, supervision gate controls (`reviewCadence`, `maxReviewSteps`, `failureHandbackThreshold`, `blockWriteInLead`, `reviewOnUserMessage`), one-click **Reset to YAML**, and cross-session `tracePath` JSONL ledger statistics (sessions, steps, switches, cache hit ratio, token breakdown by model, gate denials, and recent orchestration events).
 - **Session View Tab (`Orchestration`, beside `Chat` / `Trajectory`)**: Displays the live phase badge (`LEAD` / `EXECUTE` / `REVIEW`) and active model, step cadence progress bar and consecutive failure indicator, `reviewDue` checkpoint warning banner, manual phase switching on live sessions, session-level phase breakdown bar, and a native-transcript replay timeline filterable by **Handoffs** vs. **Steps** (with expandable `<brief>` / `<scope>` / `<report>` payloads and per-step duration, token, and cache-hit metrics).
+
+**Add an executor.** In the global panel, choose an unused name from `default`, `fast`, `light`, `standard` and `deep`, or select **Custom…** to enter a unique name. These names do not set the model, reasoning effort or default executor. The form stays open until you cancel or save successfully. The session tab lists only configured executors.
 
 ## Runtime Model Switching (`/orch` Slash Command)
 
@@ -193,7 +192,7 @@ Other DSH plugins can also call `ctx.modelOrchestrator.updateRoles(patch, { agen
 | `injectGuidance` | No | `true` | Inject the `model-orchestrator:policy` system-prompt section while enabled |
 | `tracePath` | No | `null` | Optional JSONL trace output path (supports `~/`) |
 
-> **Standby mode (`config: {}`)**: Bundle installation ships [`cordis.patch.yml`](cordis.patch.yml) with `config: {}` so the plugin loads in zero-overhead standby mode until `planner` and `executor`/`executors` are configured via `cordis.patch.yml`, `/orch`, or the **Model orchestrator** Web GUI sidebar panel.
+> **Standby mode** starts with `config: {}` in [cordis.patch.yml](cordis.patch.yml). Configure a planner and at least one executor in YAML or the Web sidebar before using `/orch`.
 
 ## Development
 

@@ -116,49 +116,47 @@ Standard `anthropic-messages`, `openai-completions`, and `openai-responses` prov
 ### 1. Install the Plugin
 
 ```bash
-dsh plugin --profile web add /absolute/path/to/dsh-model-orchestrator
+dsh plugin --profile web add file:/absolute/path/to/dsh-model-orchestrator
 ```
 
-### 2. Configure Roles in `~/.dsh/cordis.patch.yml`
+### 2. Configure roles in the Web profile
 
-DSH automatically loads `$DSH_HOME/cordis.patch.yml` (`~/.dsh/cordis.patch.yml` for all profiles, or `~/.dsh/profiles/web/cordis.patch.yml` for `web` only). Configure your models in `Settings -> Models` (or directly in `cordis.patch.yml`) and add `model-orchestrator`:
+Configure models in DSH under `Settings → Models`. The bundle already inserts `model-orchestrator`. Override that row by `id` in `~/.dsh/profiles/web/cordis.patch.yml`. If you previously inserted it manually, keep your roles and settings and replace the duplicate insert with the structure below. Each override replaces the entire `config`. The shared `~/.dsh/cordis.patch.yml` loads later and may override profile settings. See the [full example](../examples/model-orchestrator.patch.yml).
 
 ```yaml
 # Optionally disable built-in plan-mode (its tool is `exit_plan_mode`, so no name collision with `delegate_execution`) to avoid two separate planning flows
 - id: plan-mode
   disabled: true
 
-- insert:
-    - id: model-orchestrator
-      name: dsh-model-orchestrator
-      config:
-        planner:
-          provider: my-provider
-          model: strong-planner-model
-          reasoningEffort: high
-        executors:
-          fast:
-            provider: my-provider
-            model: fast-executor-model
-            reasoningEffort: low
-            description: "high-IO edits, builds, and test runs"
-          standard:
-            provider: my-provider
-            model: balanced-executor-model
-            reasoningEffort: medium
-            description: "multi-file implementation"
-        defaultExecutor: fast
-        # Optional third read-only role (registers `request_review`)
-        reviewer:
-          provider: my-provider
-          model: reviewer-model
-          reasoningEffort: medium
-        reviewCadence: 15
-        maxAllowedReviewCadence: 50
-        maxReviewSteps: 8
-        failureHandbackThreshold: 2
-        reviewOnUserMessage: true
-        tracePath: ~/.dsh/orchestrator-trace.jsonl
+- id: model-orchestrator
+  config:
+    planner:
+      provider: my-provider
+      model: strong-planner-model
+      reasoningEffort: high
+    executors:
+      fast:
+        provider: my-provider
+        model: fast-executor-model
+        reasoningEffort: low
+        description: "high-IO edits, builds, and test runs"
+      standard:
+        provider: my-provider
+        model: balanced-executor-model
+        reasoningEffort: medium
+        description: "multi-file implementation"
+    defaultExecutor: fast
+    # Optional third read-only role (registers `request_review`)
+    reviewer:
+      provider: my-provider
+      model: reviewer-model
+      reasoningEffort: medium
+    reviewCadence: 15
+    maxAllowedReviewCadence: 50
+    maxReviewSteps: 8
+    failureHandbackThreshold: 2
+    reviewOnUserMessage: true
+    tracePath: ~/.dsh/orchestrator-trace.jsonl
 ```
 
 Single-executor shorthand is also supported via `executor: { provider, model, reasoningEffort? }` in place of `executors`.
@@ -170,7 +168,7 @@ dsh --profile web --dump-config
 dsh web
 ```
 
-For headless batch runs or CI evaluations:
+For batch runs or CI, install and configure the plugin in the headless profile as well.
 
 ```bash
 dsh headless --permission-mode workspace-write --approval-policy never "Fix the failing unit tests"

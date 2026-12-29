@@ -842,6 +842,87 @@ test('GlobalPanel renders loading, standby, active, and trace states in both loc
   }
 });
 
+test('Add Executor keeps one draft, filters taken tiers and submits preset or custom names', async () => {
+  for (const locale of ['zh-CN', 'en']) {
+    const runtime = createStatefulReactMock();
+    const { plugin, sandbox } = setupVmEnv(readClientCode(), runtime.react);
+    const { ctx, slots } = createMockCtx(createLocaleService(locale));
+    plugin.apply(ctx);
+    const data = makeGlobalPayload();
+    const names: string[] = [];
+    sandbox.fetch = async (url: string, init: any) => {
+      if (url === 'api/model-orchestrator/action') {
+        const { patch } = JSON.parse(init.body);
+        names.push(...Object.keys(patch.executors));
+        Object.assign(data.config.executors, patch.executors);
+      }
+      return { status: 200, async json() { return { ok: true, value: data }; } };
+    };
+    const Panel = slots.find((s) => s.name === 'main')!.component;
+    runtime.render(Panel, {});
+    let tree = await runtime.flush(Panel, {});
+    const field = (id: string) => findAll(tree, (n) => n.props.id === id)[0];
+    const button = (pattern: RegExp) => findAll(tree, (n) =>
+      n.type === 'button' && pattern.test(textOf(n).trim()))[0]!;
+    const open = () => button(/^\+ (Add|新增) Executor$/);
+    const submit = () => button(/^(Add|添加) Executor$/).props.onClick();
+    const render = () => { tree = runtime.rerenderWith(Panel, {}); };
+    const change = (id: string, value: string) => {
+      field(id)!.props.onChange({ target: { value } });
+      render();
+    };
+    const tier = 'dmo-add-exec-name';
+    const custom = 'dmo-add-exec-custom';
+    open().props.onClick();
+    render();
+    open().props.onClick();
+    render();
+    assert.ok(field(tier), 'A second click must not collapse an empty form');
+    assert.equal(open().props.disabled, true);
+    assert.equal(field(tier)!.type, 'select');
+    const options = () => findAll(field(tier), (n) => n.type === 'option').map((n) => n.props.value);
+    assert.deepEqual(options(), ['', 'default', 'light', 'standard', 'custom']);
+    change(tier, 'custom');
+    change(custom, 'fast');
+    change('add-exec-provider', 'exec-p');
+    submit();
+    render();
+    assert.deepEqual(names, []);
+    assert.match(textOf(tree), /already exists|已存在同名/);
+    change(custom, '  my-tier  ');
+    open().props.onClick();
+    render();
+    assert.equal(field(custom)!.props.value, '  my-tier  ');
+    submit();
+    tree = await runtime.flush(Panel, {});
+    assert.deepEqual(names, ['my-tier']);
+    assert.equal(field(tier), undefined);
+    open().props.onClick();
+    render();
+    change(tier, 'custom');
+    assert.equal(field(custom)!.props.value, '');
+    change(custom, 'discard-me');
+    button(/^(Cancel|取消)$/).props.onClick();
+    render();
+    assert.equal(field(tier), undefined);
+    open().props.onClick();
+    render();
+    assert.equal(field(tier)!.props.value, '');
+    change(tier, 'custom');
+    assert.equal(field(custom)!.props.value, '');
+    change(tier, 'light');
+    assert.equal(field(custom), undefined);
+    change('add-exec-provider', 'exec-p');
+    submit();
+    tree = await runtime.flush(Panel, {});
+    assert.deepEqual(names, ['my-tier', 'light']);
+    open().props.onClick();
+    render();
+    assert.equal(options().includes('light'), false);
+    runtime.unmount();
+  }
+});
+
 test('SessionTab renders initial state, live execute state, expandable handoff, gate denials, cold offline controls, and 404 new session', async () => {
   const code = readClientCode();
 

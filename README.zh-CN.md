@@ -65,51 +65,49 @@ flowchart TB
 ```bash
 npm install --legacy-peer-deps
 npm run build
-dsh plugin --profile web add /absolute/path/to/dsh-model-orchestrator
+dsh plugin --profile web add file:/absolute/path/to/dsh-model-orchestrator
 ```
 
-> 若目标 profile 包含 `pnpm-workspace.yaml` 导致 `dsh plugin add` 报 `ERR_PNPM_ADDING_TO_ROOT`，可直接把构建目录挂入 `cordis.patch.yml`（`name: /absolute/path/to/dsh-model-orchestrator/dist/index.js`），并将 DSH 宿主的 `node_modules/@deepseek-ai` 软链到插件 `node_modules/@deepseek-ai` 下，详见 [AGENT_INSTALL.md](AGENT_INSTALL.md)。
+> 如果 pnpm 提示 `ERR_PNPM_ADDING_TO_ROOT`，确认当前目标是 Web profile 的工作区根目录后，把上面的 `add file:` 改成 `add -w file:` 重试。
 
-### 写入默认配置 `~/.dsh/cordis.patch.yml`
+### 在 Web profile 中配置角色
 
-DSH 启动时会自动读取 `~/.dsh/cordis.patch.yml`（全局生效；只对 Web 生效则写入 `~/.dsh/profiles/web/cordis.patch.yml`）。先在 Web 界面 `Settings -> Models` 或配置文件里填好模型，再启用 `model-orchestrator`（完整示例见 [examples/model-orchestrator.patch.yml](examples/model-orchestrator.patch.yml)）：
+先在 DSH 的 `Settings → Models` 中配置模型。安装包已插入 `model-orchestrator`，在 `~/.dsh/profiles/web/cordis.patch.yml` 中按 `id` 覆盖即可。若旧配置已有同名 `insert`，请保留角色和参数，改用下方结构。每次覆盖会替换整个 `config`。跨 profile 共用的 `~/.dsh/cordis.patch.yml` 加载得更晚，可能覆盖这里的设置。参见[完整示例](examples/model-orchestrator.patch.yml)。
 
 ```yaml
 # 可选关掉内置 plan-mode（其工具为 exit_plan_mode，与 delegate_execution 不重名），避免两套规划流程并存
 - id: plan-mode
   disabled: true
 
-- insert:
-    - id: model-orchestrator
-      name: dsh-model-orchestrator
-      config:
-        planner:
-          provider: <your-planner-provider>
-          model: <your-planner-model>
-          # 建议显式配置思考档位；若同时配了深度 reviewer，planner 用 low/medium 可避免单步超长思考与重复审查
-          reasoningEffort: low
-        executors:
-          fast:
-            provider: <your-fast-executor-provider>
-            model: <your-fast-executor-model>
-            reasoningEffort: high
-            description: "主力高频编码、批量读取、构建与单测执行"
-          light:
-            provider: <your-light-executor-provider>
-            model: <your-light-executor-model>
-            reasoningEffort: low
-            description: "轻量快速局部修改与日志提取"
-        defaultExecutor: fast
-        reviewer:
-          provider: <your-reviewer-provider>
-          model: <your-reviewer-model>
-          reasoningEffort: high
-          description: "只读深度审查（契约、逻辑、并发与安全 P0-P2）"
-        reviewCadence: 15
-        maxReviewSteps: 8
-        failureHandbackThreshold: 2
-        reviewOnUserMessage: true
-        tracePath: ~/.dsh/orchestrator-trace.jsonl
+- id: model-orchestrator
+  config:
+    planner:
+      provider: <your-planner-provider>
+      model: <your-planner-model>
+      # 建议显式配置思考档位；若同时配了深度 reviewer，planner 用 low/medium 可避免单步超长思考与重复审查
+      reasoningEffort: low
+    executors:
+      fast:
+        provider: <your-fast-executor-provider>
+        model: <your-fast-executor-model>
+        reasoningEffort: high
+        description: "主力高频编码、批量读取、构建与单测执行"
+      light:
+        provider: <your-light-executor-provider>
+        model: <your-light-executor-model>
+        reasoningEffort: low
+        description: "轻量快速局部修改与日志提取"
+    defaultExecutor: fast
+    reviewer:
+      provider: <your-reviewer-provider>
+      model: <your-reviewer-model>
+      reasoningEffort: high
+      description: "只读深度审查（契约、逻辑、并发与安全 P0-P2）"
+    reviewCadence: 15
+    maxReviewSteps: 8
+    failureHandbackThreshold: 2
+    reviewOnUserMessage: true
+    tracePath: ~/.dsh/orchestrator-trace.jsonl
 ```
 
 只有一个执行模型时，可直接把 `executors` 换成 `executor: { provider, model, reasoningEffort? }`。
@@ -117,10 +115,9 @@ DSH 启动时会自动读取 `~/.dsh/cordis.patch.yml`（全局生效；只对 W
 ### 校验并启动
 
 ```bash
+# 检查合并结果，确认只有一条 id 为 model-orchestrator 的记录。
+# --dump-config 不会加载插件代码，启动后再检查 Web 侧栏的模型编排面板。
 dsh --profile web --dump-config
-# 注意：--dump-config 只校验 YAML 合并，不会实际 import 插件代码。
-# 建议再跑一次单步无副作用校验，确认无 "failed to import" 警告且 tracePath 已写入 session_init：
-dsh --profile headless --json "Reply OK only."
 dsh web
 ```
 
@@ -130,6 +127,8 @@ dsh web
 
 - **左侧边栏全局面板（`模型编排`）**：支持 `config: {}` 零配置待机初始化，可直接可视化调整 **Planner（`LEAD`）**、命名 **Executors** 档位（增删改与切换默认档）及可选只读 **Reviewer**，实时修改监督门控参数（`reviewCadence`、`maxReviewSteps`、`failureHandbackThreshold`、`blockWriteInLead`、`reviewOnUserMessage`），支持一键恢复初始 YAML 配置，并汇总展示跨会话 `tracePath` JSONL 账本统计（会话数、总步数、阶段切换、缓存命中率、按模型拆分的 Token 与耗时、门控拦截次数及最近编排事件）。
 - **会话视图标签页（`编排状态`，位于 `Chat` / `Trajectory` 旁）**：实时展示当前阶段徽章（`LEAD` / `EXECUTE` / `REVIEW`）与生效模型、步数预算进度条与连续失败计数、`reviewDue` 复查锁存横幅，支持在线会话手动切换阶段，并提供单会话阶段占比条与原生轨迹重放时间线（可按交接事件 Handoffs 或单步执行 Steps 筛选，展开查看 `<brief>` / `<scope>` / `<report>` 原文及每步耗时、Token 与缓存命中率）。
+
+**新增 Executor** 时，下拉框只显示 `default`、`fast`、`light`、`standard`、`deep` 中未使用的名称，也可选「自定义」填写其他名称。名称不决定模型、推理强度或默认执行档位。只有取消或保存成功才会关闭表单。会话里切换档位时只能选择已经配置的 Executor。
 
 ## 运行时用 `/orch` 命令热换模型
 
@@ -192,7 +191,7 @@ dsh web
 | `injectGuidance` | 否 | `true` | 启用时注入 `model-orchestrator:policy` 系统提示段落 |
 | `tracePath` | 否 | `null` | JSONL 观测日志路径（支持 `~/`） |
 
-> **待机模式（`config: {}`）**：插件包内置的 [`cordis.patch.yml`](cordis.patch.yml) 默认配置为 `config: {}`（零开销待机模式），直到通过 `cordis.patch.yml`、`/orch` 命令或 Web GUI 左侧「模型编排」面板完成 `planner` 与 `executor`/`executors` 绑定后正式接管会话编排。
+> **待机模式**。内置的 [cordis.patch.yml](cordis.patch.yml) 使用 `config: {}`。先通过 YAML 或 Web 侧栏配置 Planner 和至少一个 Executor，然后才能使用 `/orch`。
 
 ## 本地开发与测试
 

@@ -32,27 +32,33 @@ Propose a concise configuration using **only** provider/model IDs and `reasoning
 npm install --legacy-peer-deps
 npm run build
 npm test
-dsh plugin --profile <profile> add /absolute/path/to/dsh-model-orchestrator
+dsh plugin --profile <profile> add file:/absolute/path/to/dsh-model-orchestrator
 ```
 
-If `dsh plugin add` fails with `ERR_PNPM_ADDING_TO_ROOT` on workspace-backed DSH profiles, load the built entry directly in `cordis.patch.yml` (`name: /absolute/path/to/dsh-model-orchestrator/dist/index.js`) and symlink the host DSH `@deepseek-ai` peer scope so ESM imports resolve against the running DSH installation:
-
-```bash
-ln -sfn "$(dirname "$(realpath "$(which dsh)")")/../node_modules/@deepseek-ai" \
-  /absolute/path/to/dsh-model-orchestrator/node_modules/@deepseek-ai
-```
+If pnpm reports `ERR_PNPM_ADDING_TO_ROOT`, confirm the target profile is the intended workspace root, then retry with `add -w file:/absolute/path/to/dsh-model-orchestrator`. Verify the profile lists the package under `dsh.profile.bundles`.
 
 ## 4. Adapt `cordis.patch.yml` Safely
 
 1. Back up the target patch file first (`cp <patch> <patch>.bak-before-orchestrator`).
-2. Merge an entry based on [examples/model-orchestrator.patch.yml](examples/model-orchestrator.patch.yml) with the user's confirmed `planner`, `executors` (or `executor`), optional `reviewer`, explicit per-role `reasoningEffort`, `reviewCadence` (default `15`), `failureHandbackThreshold` (default `2`), and `blockWriteInLead: true`.
+2. The installed bundle already inserts `model-orchestrator`. Replace any previous manual insert for this plugin with an override by ID. Each overlay replaces the entire `config`, so retain the complete configuration. Use [examples/model-orchestrator.patch.yml](examples/model-orchestrator.patch.yml) with the user's confirmed `planner`, `executors` (or `executor`), optional `reviewer`, explicit per-role `reasoningEffort`, `reviewCadence` (default `15`), `failureHandbackThreshold` (default `2`), and `blockWriteInLead: true`.
 3. Keep all existing providers, plugins, and user settings intact.
 4. Note for Gemini-family endpoints that enforce `thought_signature` on continuous tool calls: verify whether the user's gateway/adapter preserves or validates `thought_signature` across model switches before choosing Gemini for both Lead and Executor.
 
+### Manual entry for profiles without the bundle
+
+If the target profile loads the built server entry directly and has no bundle registration, keep a single manual insert. Use the built file's absolute path and ensure the host DSH peer packages resolve from that directory. The example below starts in standby. Put the full role configuration under `config` to activate it. Do not combine this with the bundle installation.
+
+```yaml
+- insert:
+    - id: model-orchestrator
+      name: /absolute/path/to/dsh-model-orchestrator/dist/index.js
+      config: {}
+```
+
 ## 5. Verify & Report
 
-- Run `dsh --profile <profile> --dump-config` to verify YAML merging and `model-orchestrator` config entries.
-- **Important**: `--dump-config` does **not** import plugin modules at runtime. Run a 1-step headless smoke check (`dsh --profile headless --json "Reply OK only."`) and verify:
+- Run `dsh --profile <profile> --dump-config` and verify that the composed YAML contains exactly one `model-orchestrator` entry with the expected roles.
+- **Important**: `--dump-config` does **not** import plugin modules at runtime. Launch the profile where you installed the plugin. Check the sidebar in Web, or run a one-step smoke check for a headless installation. Verify the following.
   1. stderr has **no** `failed to import` / `ERR_MODULE_NOT_FOUND` warning;
   2. When tracing and orchestration are enabled, check `session_init` for the expected planner and reasoning effort. With `defaultSessionEnabled: false`, check that a new session stays OFF until explicitly enabled.
 - Report files modified, backup path, confirmed role bindings, verification output, and the runtime `/orch` commands:
