@@ -131,6 +131,8 @@ dsh web
 - **左侧边栏全局面板（`模型编排`）**：支持 `config: {}` 零配置待机初始化，可直接可视化调整 **Planner（`LEAD`）**、命名 **Executors** 档位（增删改与切换默认档）及可选只读 **Reviewer**，实时修改监督门控参数（`reviewCadence`、`maxReviewSteps`、`failureHandbackThreshold`、`blockWriteInLead`、`reviewOnUserMessage`），支持一键恢复初始 YAML 配置，并汇总展示跨会话 `tracePath` JSONL 账本统计（会话数、总步数、阶段切换、缓存命中率、按模型拆分的 Token 与耗时、门控拦截次数及最近编排事件）。
 - **会话视图标签页（`编排状态`，位于 `Chat` / `Trajectory` 旁）**：实时展示当前阶段徽章（`LEAD` / `EXECUTE` / `REVIEW`）与生效模型、步数预算进度条与连续失败计数、`reviewDue` 复查锁存横幅，支持在线会话手动切换阶段，并提供单会话阶段占比条与原生轨迹重放时间线（可按交接事件 Handoffs 或单步执行 Steps 筛选，展开查看 `<brief>` / `<scope>` / `<report>` 原文及每步耗时、Token 与缓存命中率）。
 
+**新增 Executor** 时，下拉框只显示 `default`、`fast`、`light`、`standard`、`deep` 中未使用的名称，也可选「自定义」填写其他名称。名称不决定模型、推理强度或默认执行档位。只有取消或保存成功才会关闭表单。会话里切换档位时只能选择已经配置的 Executor。
+
 ## 运行时用 `/orch` 命令热换模型
 
 在 DSH Web 或 TUI 聊天框里输入 `/orch`，无需改 YAML 或重启即可查看、切换会话编排与角色绑定。角色覆盖项会校验模型目录并写入 `$DSH_HOME/orchestrator-overrides.json`：

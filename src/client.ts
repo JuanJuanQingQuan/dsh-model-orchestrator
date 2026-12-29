@@ -76,7 +76,10 @@ const EN_DICT: Record<string, string> = {
   'executors.add': '+ Add Executor',
   'executors.addTitle': 'New executor tier',
   'executors.addSubmit': 'Add Executor',
-  'executors.nameRequired': 'Executor tier name is required.',
+  'executors.selectTier': 'Select a tier name',
+  'executors.custom': 'Custom…',
+  'executors.customName': 'Custom tier name',
+  'executors.nameRequired': 'Select a tier name or enter a custom name.',
   'executors.nameExists': 'An executor with this name already exists.',
 
   'reviewer.title': 'Reviewer (Read-Only)',
@@ -283,7 +286,10 @@ const ZH_DICT: Record<string, string> = {
   'executors.add': '+ 新增 Executor',
   'executors.addTitle': '新增 Executor 档位',
   'executors.addSubmit': '添加 Executor',
-  'executors.nameRequired': '请填写 Executor 档位名称。',
+  'executors.selectTier': '请选择档位名称',
+  'executors.custom': '自定义…',
+  'executors.customName': '自定义档位名称',
+  'executors.nameRequired': '请选择档位名称或填写自定义名称。',
   'executors.nameExists': '已存在同名 Executor。',
 
   'reviewer.title': 'Reviewer（只读审查员）',
@@ -1697,8 +1703,8 @@ function ChevronIcon(props: { open: boolean }): any {
           maxReviewSteps: string;
           failureHandbackThreshold: string;
         }>({ reviewCadence: '15', maxReviewSteps: '8', failureHandbackThreshold: '2' });
-        const [addOpen, setAddOpen] = useState<boolean>(false);
-        const [addName, setAddName] = useState<string>('');
+        const [addTier, setAddTier] = useState<string | null>(null);
+        const [customName, setCustomName] = useState<string>('');
         const [addDraft, setAddDraft] = useState<RoleDraft>(emptyRoleDraft());
         const [standbyTierName, setStandbyTierName] = useState<string>('default');
         const [standbyPlanner, setStandbyPlanner] = useState<RoleDraft>(emptyRoleDraft());
@@ -2054,8 +2060,17 @@ function ChevronIcon(props: { open: boolean }): any {
             });
           };
 
+          const addOpen = addTier !== null;
+          const availableTiers = ['default', 'fast', 'light', 'standard', 'deep'].filter(
+            (name) => !executorNames.includes(name),
+          );
+          const closeAddExecutor = () => {
+            setAddTier(null);
+            setCustomName('');
+            setAddDraft(emptyRoleDraft());
+          };
           const onAddExecutor = () => {
-            const trimmed = addName.trim();
+            const trimmed = addTier === 'custom' ? customName.trim() : addTier;
             if (!trimmed) {
               setNotice({ kind: 'error', text: t('executors.nameRequired') });
               return;
@@ -2073,11 +2088,7 @@ function ChevronIcon(props: { open: boolean }): any {
               { type: 'update_roles', patch: { executors: { [trimmed]: role } } },
               t('notice.executorAdded'),
             ).then((ok) => {
-              if (ok) {
-                setAddOpen(false);
-                setAddName('');
-                setAddDraft(emptyRoleDraft());
-              }
+              if (ok) closeAddExecutor();
             });
           };
 
@@ -2203,8 +2214,8 @@ function ChevronIcon(props: { open: boolean }): any {
                 {
                   type: 'button',
                   className: 'dmo-btn',
-                  disabled: busy,
-                  onClick: () => setAddOpen(!addOpen),
+                  disabled: busy || addOpen,
+                  onClick: () => setAddTier((current) => current ?? ''),
                 },
                 t('executors.add'),
               ),
@@ -2224,15 +2235,33 @@ function ChevronIcon(props: { open: boolean }): any {
                       { className: 'dmo-field-label', htmlFor: 'dmo-add-exec-name' },
                       t('standby.tierName'),
                     ),
-                    h('input', {
-                      id: 'dmo-add-exec-name',
-                      className: 'dmo-input',
-                      type: 'text',
-                      placeholder: 'fast',
-                      value: addName,
-                      onChange: (e: any) => setAddName(e?.target?.value ?? ''),
-                    }),
+                    h(
+                      'select',
+                      {
+                        id: 'dmo-add-exec-name',
+                        className: 'dmo-select',
+                        value: addTier,
+                        onChange: (e: any) => setAddTier(e.target.value),
+                      },
+                      h('option', { value: '' }, t('executors.selectTier')),
+                      ...availableTiers.map((name) => h('option', { key: name, value: name }, name)),
+                      h('option', { value: 'custom' }, t('executors.custom')),
+                    ),
                   ),
+                  addTier === 'custom'
+                    ? h(
+                        'div',
+                        { className: 'dmo-field' },
+                        h('label', { className: 'dmo-field-label', htmlFor: 'dmo-add-exec-custom' }, t('executors.customName')),
+                        h('input', {
+                          id: 'dmo-add-exec-custom',
+                          className: 'dmo-input',
+                          type: 'text',
+                          value: customName,
+                          onChange: (e: any) => setCustomName(e.target.value),
+                        }),
+                      )
+                    : null,
                   h(RoleFields, {
                     key: 'add-exec-fields',
                     catalog,
@@ -2260,11 +2289,7 @@ function ChevronIcon(props: { open: boolean }): any {
                         type: 'button',
                         className: 'dmo-btn',
                         disabled: busy,
-                        onClick: () => {
-                          setAddOpen(false);
-                          setAddName('');
-                          setAddDraft(emptyRoleDraft());
-                        },
+                        onClick: closeAddExecutor,
                       },
                       t('executors.cancel'),
                     ),
