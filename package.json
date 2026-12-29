@@ -31,10 +31,19 @@
       "types": "./dist/history.d.ts",
       "default": "./dist/history.js"
     },
+    "./routes": {
+      "types": "./dist/routes.d.ts",
+      "default": "./dist/routes.js"
+    },
+    "./client": "./dist/client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
     "./package.json": "./package.json"
   },
   "files": [
     "dist",
+    "cordis.patch.yml",
+    "locale/*.json",
     "icon.svg",
     "examples/**/*.yml",
     "docs/**/*.md",
@@ -48,7 +57,21 @@
     "prepare": "npm run build"
   },
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=22.0.0",
+    "dsh": ">=0.3.0-rc.4"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.2.1",

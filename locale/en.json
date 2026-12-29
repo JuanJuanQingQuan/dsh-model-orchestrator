@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Model orchestrator",
+    "description": "Shared-trajectory multi-model orchestration with a global sidebar panel for role mappings and cross-session ledger stats, plus a per-session Orchestration tab showing live phase, handoff history, and step telemetry."
+  }
+}
