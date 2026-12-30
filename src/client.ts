@@ -40,6 +40,8 @@ const EN_DICT: Record<string, string> = {
   'global.loading': 'Loading orchestrator configuration...',
   'global.loadError': 'Failed to load orchestrator configuration',
   'global.dismiss': 'Dismiss',
+  'global.defaultSession': 'New sessions default',
+  'global.defaultSessionHint': 'Whether new sessions start with orchestration enabled (existing sessions unchanged).',
 
   'standby.title': 'Initialize orchestrator',
   'standby.desc': 'The orchestrator is in standby mode. Pick a planner (LEAD) and an initial executor tier to activate it.',
@@ -232,6 +234,8 @@ const EN_DICT: Record<string, string> = {
   'notice.gatesSaved': 'Supervision gates updated.',
   'notice.resetDone': 'Reset to YAML defaults.',
   'notice.initialized': 'Orchestrator initialized.',
+  'notice.defaultSessionEnabled': 'New sessions will start with orchestration enabled.',
+  'notice.defaultSessionDisabled': 'New sessions will start with orchestration disabled.',
 
   'common.na': 'N/A',
 };
@@ -250,6 +254,8 @@ const ZH_DICT: Record<string, string> = {
   'global.loading': '正在加载编排配置...',
   'global.loadError': '加载编排配置失败',
   'global.dismiss': '关闭',
+  'global.defaultSession': '新会话默认开启',
+  'global.defaultSessionHint': '控制新会话默认是否开启编排（不影响已有会话）。',
 
   'standby.title': '初始化模型编排',
   'standby.desc': '编排器当前处于待机模式。请选择 Planner（LEAD）与初始 Executor 档位以启用。',
@@ -442,6 +448,8 @@ const ZH_DICT: Record<string, string> = {
   'notice.gatesSaved': '监督门控已更新。',
   'notice.resetDone': '已恢复初始 YAML 配置。',
   'notice.initialized': '编排器已初始化。',
+  'notice.defaultSessionEnabled': '已设为新会话默认开启编排。',
+  'notice.defaultSessionDisabled': '已设为新会话默认关闭编排。',
 
   'common.na': '无',
 };
@@ -456,6 +464,7 @@ const CSS_TEXT = [
   '.dmo-title { margin: 0; font-size: 20px; font-weight: 600; color: var(--dsw-alias-label-primary); }',
   '.dmo-subtitle { margin: 4px 0 0; color: var(--dsw-alias-label-secondary); font-size: 12px; }',
   '.dmo-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }',
+  '.dmo-header-toggle { display: inline-flex; align-items: center; gap: 6px; padding: 3px 8px; border-radius: 7px; border: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-2); }',
   '.dmo-card { background: var(--dsw-alias-bg-layer-3, var(--dsw-alias-bg-layer-1)); border: 1px solid var(--dsw-alias-border-l2, var(--dsw-alias-border-l1)); border-radius: 12px; padding: 16px; display: flex; flex-direction: column; gap: 12px; min-width: 0; }',
   '.dmo-card-plan { box-shadow: inset 3px 0 0 var(--dsw-alias-state-business-primary); }',
   '.dmo-card-execute { box-shadow: inset 3px 0 0 var(--dsw-alias-state-success-primary); }',
@@ -1868,6 +1877,32 @@ function ChevronIcon(props: { open: boolean }): any {
                   ? t('global.badge.overrides')
                   : t('global.badge.yaml'),
             ),
+            data.configured && cfg
+              ? h(
+                  'div',
+                  { className: 'dmo-header-toggle', title: t('global.defaultSessionHint') },
+                  h('span', { className: 'dmo-muted' }, t('global.defaultSession')),
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      role: 'switch',
+                      'aria-checked': cfg.defaultSessionEnabled !== false,
+                      'aria-label': t('global.defaultSession'),
+                      className: 'dmo-switch' + (cfg.defaultSessionEnabled !== false ? ' dmo-switch-on' : ''),
+                      disabled: busy,
+                      onClick: () => {
+                        const next = cfg.defaultSessionEnabled === false;
+                        void runAction(
+                          { type: 'update_roles', patch: { defaultSessionEnabled: next } },
+                          t(next ? 'notice.defaultSessionEnabled' : 'notice.defaultSessionDisabled'),
+                        );
+                      },
+                    },
+                    h('span', { className: 'dmo-switch-knob' }),
+                  ),
+                )
+              : null,
             data.hasOverrides
               ? h(
                   'button',

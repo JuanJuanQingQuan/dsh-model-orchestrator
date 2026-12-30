@@ -98,6 +98,7 @@ function createHarness() {
         executors: { ...cfg.executors },
         defaultExecutor: patch.defaultExecutor ?? cfg.defaultExecutor,
         reviewCadence: patch.reviewCadence ?? cfg.reviewCadence,
+        defaultSessionEnabled: patch.defaultSessionEnabled ?? cfg.defaultSessionEnabled,
       });
       return cfg;
     },
@@ -211,6 +212,25 @@ test('routes serve global, session (live/cold/404), and action endpoints', async
   assert.equal(updRes.ok, true);
   assert.equal(updRes.value.config.reviewCadence, 20);
   assert.equal(updRes.value.hasOverrides, true);
+
+  const defToggleRes = await (
+    await routes.get('/api/model-orchestrator/action')!(
+      new Request('http://localhost/api/model-orchestrator/action', {
+        method: 'POST',
+        body: JSON.stringify({ type: 'update_roles', patch: { defaultSessionEnabled: false } }),
+      }),
+    )
+  ).json();
+  assert.equal(defToggleRes.ok, true);
+  assert.equal(defToggleRes.value.config.defaultSessionEnabled, false);
+
+  const badDefToggleHttp = await routes.get('/api/model-orchestrator/action')!(
+    new Request('http://localhost/api/model-orchestrator/action', {
+      method: 'POST',
+      body: JSON.stringify({ type: 'update_roles', patch: { defaultSessionEnabled: 'invalid' } }),
+    }),
+  );
+  assert.equal(badDefToggleHttp.status, 400);
 
   const swRes = await (
     await routes.get('/api/model-orchestrator/action')!(
