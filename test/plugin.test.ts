@@ -818,6 +818,7 @@ test('defaultSessionEnabled runtime override persists, affects new sessions only
     };
     const agentsMap = new Map<string, any>([['sess-existing', existingAgent]]);
     const ctx: any = {
+      reflect: { provide: () => {} },
       dshHomePath: (name: string) => path.join(tmpDir, name),
       tools: { register: () => () => {}, guard: () => {} },
       systemPrompt: { section: () => {} },
