@@ -247,6 +247,7 @@ function makeGlobalPayload(overrides: Partial<any> = {}) {
       failureHandbackThreshold: 2,
       reviewOnUserMessage: true,
       blockWriteInLead: true,
+      defaultSessionEnabled: true,
       tracePath: '/tmp/orchestrator-trace.jsonl',
     },
     hasOverrides: true,
@@ -799,7 +800,7 @@ test('GlobalPanel renders loading, standby, active, and trace states in both loc
       );
 
       // Reviewer draft state clarity when config.reviewer is null
-      const switches = findAll(tree, (n) => n.type === 'button' && n.props.role === 'switch');
+      const switches = findAll(tree, (n) => n.type === 'button' && n.props.role === 'switch' && /reviewer/i.test(String(n.props['aria-label'] ?? '')));
       assert.ok(switches.length >= 1, 'Reviewer switch should render');
       assert.equal(switches[0]!.props['aria-checked'], false);
       switches[0]!.props.onClick();
@@ -1396,4 +1397,81 @@ test('SessionTab auto-refreshes live on DSH 0.3.x SessionSnapshot running change
 
   runtime.unmount();
   assert.equal(evSubs.size, 0, 'Unmounting SessionTab must unsubscribe from eventSource');
+});
+
+test('GlobalPanel header renders defaultSessionEnabled toggle when configured, hides in standby, and posts update_roles', async () => {
+  const code = readClientCode();
+  const postedActions: any[] = [];
+  let defaultSessionEnabled = true;
+
+  // Configured mode: toggle visible in header and sends update_roles patch
+  {
+    const runtime = createStatefulReactMock();
+    const { plugin, sandbox } = setupVmEnv(code, runtime.react);
+    const localeSvc = createLocaleService('zh');
+    const { ctx, slots } = createMockCtx(localeSvc);
+    plugin.apply(ctx);
+
+    sandbox.fetch = async (url: string, init?: any) => {
+      if (url === 'api/model-orchestrator/global') {
+        const payload = makeGlobalPayload();
+        payload.config.defaultSessionEnabled = defaultSessionEnabled;
+        return { status: 200, async json() { return { ok: true, value: payload }; } };
+      }
+      if (url === 'api/model-orchestrator/action') {
+        const body = JSON.parse(init.body);
+        postedActions.push(body);
+        if (typeof body?.patch?.defaultSessionEnabled === 'boolean') {
+          defaultSessionEnabled = body.patch.defaultSessionEnabled;
+        }
+        return { status: 200, async json() { return { ok: true, value: { configured: true, config: { defaultSessionEnabled }, hasOverrides: true } }; } };
+      }
+      return { status: 404, async json() { return { ok: false }; } };
+    };
+
+    const GlobalPanel = slots.find((s) => s.name === 'main')!.component;
+    runtime.render(GlobalPanel, {});
+    const tree = await runtime.flush(GlobalPanel, {});
+    const toggleBtn = findAll(
+      tree,
+      (n) => n.type === 'button' && n.props?.role === 'switch' && n.props?.['aria-label'] === '新会话默认开启',
+    )[0];
+    assert.ok(toggleBtn, 'Header defaultSessionEnabled switch should render in configured mode');
+    assert.equal(toggleBtn.props['aria-checked'], true);
+
+    toggleBtn.props.onClick();
+    await runtime.flush(GlobalPanel, {});
+    assert.equal(postedActions.length, 1);
+    assert.deepEqual(postedActions[0], {
+      type: 'update_roles',
+      patch: { defaultSessionEnabled: false },
+    });
+    runtime.unmount();
+  }
+
+  // Standby mode: toggle must not render
+  {
+    const runtime = createStatefulReactMock();
+    const { plugin, sandbox } = setupVmEnv(code, runtime.react);
+    const localeSvc = createLocaleService('en');
+    const { ctx, slots } = createMockCtx(localeSvc);
+    plugin.apply(ctx);
+
+    sandbox.fetch = async () => ({
+      status: 200,
+      async json() {
+        return { ok: true, value: makeGlobalPayload({ configured: false, config: null }) };
+      },
+    });
+
+    const GlobalPanel = slots.find((s) => s.name === 'main')!.component;
+    runtime.render(GlobalPanel, {});
+    const tree = await runtime.flush(GlobalPanel, {});
+    const toggleBtn = findAll(
+      tree,
+      (n) => n.type === 'button' && n.props?.role === 'switch' && n.props?.['aria-label'] === 'New sessions default',
+    )[0];
+    assert.equal(toggleBtn, undefined, 'Header defaultSessionEnabled switch should be hidden in standby mode');
+    runtime.unmount();
+  }
 });

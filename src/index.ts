@@ -244,6 +244,9 @@ function buildRawFromOverrides(overrides: RoleOverridePatch): Record<string, unk
   if (overrides.failureHandbackThreshold !== undefined) {
     raw.failureHandbackThreshold = overrides.failureHandbackThreshold;
   }
+  if (overrides.defaultSessionEnabled !== undefined) {
+    raw.defaultSessionEnabled = overrides.defaultSessionEnabled;
+  }
   return raw;
 }
 

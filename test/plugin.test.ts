@@ -791,3 +791,70 @@ test('validateRoleAgainstCatalog rejects unsupported reasoningEffort and formatS
   const report = formatStatusReport(surface, 's-metrics', 'orch');
   assert.match(report, /Metrics : steps=4, llmTime=12\.5s, cacheHit=80\.0%, out=1500/);
 });
+
+test('defaultSessionEnabled runtime override persists, affects new sessions only, and resets to YAML default', async () => {
+  const base = resolveConfig({
+    planner: { provider: 'p1', model: 'm-lead' },
+    executor: { provider: 'p1', model: 'm-exec' },
+    defaultSessionEnabled: true,
+  });
+  const overridden = applyConfigOverrides(base, { defaultSessionEnabled: false });
+  assert.equal(overridden.defaultSessionEnabled, false);
+  assert.throws(
+    () => applyConfigOverrides(base, { defaultSessionEnabled: 'no' as unknown as boolean }),
+    /defaultSessionEnabled must be a boolean/,
+  );
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-orch-def-'));
+  try {
+    const selected: Array<{ sid: string; selection: any }> = [];
+    const existingAgent = {
+      session: { id: 'sess-existing', events: [] },
+      model: { select: (selection: any) => selected.push({ sid: 'sess-existing', selection }) },
+    };
+    const newAgent = {
+      session: { id: 'sess-new', events: [] },
+      model: { select: (selection: any) => selected.push({ sid: 'sess-new', selection }) },
+    };
+    const agentsMap = new Map<string, any>([['sess-existing', existingAgent]]);
+    const ctx: any = {
+      dshHomePath: (name: string) => path.join(tmpDir, name),
+      tools: { register: () => () => {}, guard: () => {} },
+      systemPrompt: { section: () => {} },
+      agents: { get: (id: string) => agentsMap.get(id), list: () => [...agentsMap.values()] },
+      llm: {},
+      on: () => {},
+    };
+
+    const ctrl = new ModelOrchestratorController(ctx, {
+      planner: { provider: 'p1', model: 'm-lead' },
+      executor: { provider: 'p1', model: 'm-exec' },
+      defaultSessionEnabled: true,
+    });
+    ctrl.initAgent(existingAgent);
+    assert.equal(ctrl.getState('sess-existing').enabled, true);
+
+    await ctrl.updateRoles({ defaultSessionEnabled: false });
+    assert.equal(ctrl.config?.defaultSessionEnabled, false);
+    // Existing initialized session stays enabled
+    assert.equal(ctrl.getState('sess-existing').enabled, true);
+
+    // Newly initialized session picks up the updated default
+    agentsMap.set('sess-new', newAgent);
+    ctrl.initAgent(newAgent);
+    assert.equal(ctrl.getState('sess-new').enabled, false);
+
+    // Persisted in overrides file for both YAML-backed and standby-bootstrapped controllers
+    const reloaded = new ModelOrchestratorController(ctx, {
+      planner: { provider: 'p1', model: 'm-lead' },
+      executor: { provider: 'p1', model: 'm-exec' },
+      defaultSessionEnabled: true,
+    });
+    assert.equal(reloaded.config?.defaultSessionEnabled, false);
+
+    await ctrl.resetRoles();
+    assert.equal(ctrl.config?.defaultSessionEnabled, true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

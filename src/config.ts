@@ -71,6 +71,7 @@ export interface RoleOverridePatch {
   reviewCadence?: number;
   maxReviewSteps?: number;
   failureHandbackThreshold?: number;
+  defaultSessionEnabled?: boolean;
 }
 
 export interface ModelSelection {
@@ -410,7 +411,7 @@ export function applyConfigOverrides(
     overridesPath: baseConfig.overridesPath === undefined ? undefined : (baseConfig.overridesPath ?? false),
     initSessionWithPlanner: baseConfig.initSessionWithPlanner,
     injectGuidance: baseConfig.injectGuidance,
-    defaultSessionEnabled: baseConfig.defaultSessionEnabled,
+    defaultSessionEnabled: overrides.defaultSessionEnabled ?? baseConfig.defaultSessionEnabled,
     ...(baseConfig.tracePath ? { tracePath: baseConfig.tracePath } : {}),
   };
 
